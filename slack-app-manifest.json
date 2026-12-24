@@ -1,0 +1,36 @@
+{
+  "display_information": {
+    "name": "Light Desktop Client",
+    "description": "Personal lightweight desktop client. Acts only as the person who installs it."
+  },
+  "oauth_config": {
+    "scopes": {
+      "user": [
+        "channels:history", "channels:read", "channels:write",
+        "groups:history", "groups:read", "groups:write",
+        "im:history", "im:read", "im:write",
+        "mpim:history", "mpim:read", "mpim:write",
+        "users:read", "users:write", "users.profile:write", "usergroups:read", "team:read",
+        "chat:write", "reactions:read", "reactions:write",
+        "files:read", "files:write", "canvases:read", "emoji:read",
+        "pins:read", "pins:write", "bookmarks:read",
+        "search:read", "todos:read", "todos:write",
+        "dnd:read", "dnd:write"
+      ]
+    }
+  },
+  "settings": {
+    "event_subscriptions": {
+      "user_events": [
+        "message.channels", "message.groups", "message.im", "message.mpim",
+        "reaction_added", "reaction_removed",
+        "user_change", "team_join", "emoji_changed", "dnd_updated",
+        "channel_rename", "channel_archive", "group_rename", "group_archive",
+        "member_joined_channel", "member_left_channel"
+      ]
+    },
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": true,
+    "token_rotation_enabled": false
+  }
+}

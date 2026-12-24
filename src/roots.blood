@@ -1,0 +1,20 @@
+/// The Mac's trusted certificates. Blood reads them again for every new client and socket, and one
+/// read costs about 50 ms of CPU, so they are read once a day and kept in the app's own folder.
+namespace slack
+
+pub layer RootsOnce(folder: str): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sys.Fs, std.sys.Clock } {
+    let saved: std.sync.Shared<std.sync.Mutex<Option<std.sys.RootSource>>> = std.sync.Shared.new_mutex<Option<std.sys.RootSource>>(.None)
+
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let known: Option<std.sys.RootSource> = std.sync.Shared.with_mutex(saved, { mut s =>
+            if s is .None { s = load_roots(folder) }
+            if s is .None {
+                s = try { .Some(std.sys.TlsRoots.system_roots()?) } catch { std.sys.IoError { .. } => .None }
+                if s is .Some(r) { save_roots(folder, r) }
+            }
+            s.clone()
+        })
+        // Nothing cached means the read failed; ask again so the caller sees why.
+        match move known { .Some(r) => r, .None => std.sys.TlsRoots.system_roots()? }
+    }
+}

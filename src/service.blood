@@ -1,0 +1,166 @@
+/// Messages between the window and the network threads. The window never waits for the network.
+namespace slack
+
+pub struct Outgoing {
+    channel_id: str
+    text: str
+    mentions: Vec<Mention> = []
+    parent_id: str = ""
+    /// Also show a thread reply in the channel.
+    broadcast: bool = false
+}
+
+pub enum Upload { Path(str), Bytes { name: str, data: Vec<u8> } }
+
+/// The lists that share one results view.
+@derive(Eq)
+pub enum HitList { Search(str), Mentions, Threads, Later, Pins(str) }
+
+pub enum Cmd {
+    OpenChannel { id: str }
+    /// Recent messages and unread counts for conversations that are not on screen.
+    Backfill { ids: Vec<str> }
+    /// Show the part of a conversation around one message.
+    LoadAround { id: str, ts: str }
+    LoadOlder { id: str, before: str }
+    LoadThread { id: str, parent: str }
+    MarkRead { id: str, ts: str }
+    Send { temp_id: str, message: Outgoing }
+    Schedule { message: Outgoing, post_at: i64 }
+    ListScheduled
+    DeleteScheduled { id: str, scheduled_id: str }
+    UploadFiles { files: Vec<Upload>, message: Outgoing }
+    Edit { id: str, ts: str, text: str, mentions: Vec<Mention> }
+    Delete { id: str, ts: str }
+    React { id: str, ts: str, name: str, add: bool }
+    Pin { id: str, ts: str, add: bool }
+    LoadHits { list: HitList }
+    SaveForLater { id: str, ts: str }
+    CompleteLater { todo_id: str }
+    /// Files in one conversation, or everywhere when `id` is "".
+    LoadFiles { id: str }
+    LoadBookmarks { id: str }
+    LoadMembers { id: str }
+    LoadCanvas { file_id: str }
+    Download { url: str, name: str }
+    FetchImage { url: str, max_px: u32 }
+    PollPresence { users: Vec<str> }
+    SetStatus { emoji: str, text: str, expires: i64 }
+    SetAway { away: bool }
+    /// Minutes to pause notifications; 0 resumes.
+    Snooze { minutes: u64 }
+    OpenDm { users: Vec<str> }
+    BrowseChannels
+    Join { id: str }
+    Leave { id: str }
+    CreateChannel { name: str, private: bool }
+    SetTopic { id: str, topic: str }
+    MeMessage { id: str, text: str }
+}
+
+pub enum Update {
+    Work(Workspace)
+    Synced { me: str, users: Map<str, User>, channels: Vec<Conversation> }
+    Online
+    Offline
+    Error(str)
+    Info(str)
+    Users(Vec<User>)
+    Presence { user: str, online: bool }
+    ChannelAdded(Conversation)
+    ChannelRemoved { id: str }
+    ChannelRenamed { id: str, name: str }
+    TopicChanged { id: str, topic: str }
+    /// Newest page. `counted` is false when the channel was just opened.
+    ChannelLoaded { id: str, messages: Vec<Message>, counted: bool, unread: u32, mentions: u32, last_read: str, has_older: bool }
+    AroundLoaded { id: str, messages: Vec<Message>, has_older: bool, has_newer: bool }
+    OlderLoaded { id: str, messages: Vec<Message>, has_older: bool }
+    ThreadLoaded { id: str, parent: Option<Message>, parent_id: str, replies: Vec<Message> }
+    Received { id: str, message: Message }
+    Changed { id: str, message: Message }
+    Deleted { id: str, ts: str }
+    Sent { id: str, temp_id: str, message: Message }
+    SendFailed { id: str, temp_id: str, error: str }
+    ReactionChanged { id: str, ts: str, kind: str, user: str, added: bool }
+    Hits { list: HitList, hits: Vec<Hit>, error: str }
+    LaterDone { todo_id: str }
+    Files { id: str, files: Vec<FileInfo> }
+    Bookmarks { id: str, bookmarks: Vec<Bookmark> }
+    Members { id: str, users: Vec<str> }
+    Canvas { file_id: str, markdown: str }
+    Channels(Vec<ChannelInfo>)
+    ScheduledList(Vec<Scheduled>)
+    CustomEmoji(Map<str, str>)
+    Downloaded(str)
+    /// Straight RGBA; `w` is 0 when the picture could not be loaded.
+    Image { url: str, w: u32, h: u32, rgba: Vec<u8> }
+    OpenConversation { id: str }
+    /// Unix times: manual pause end, and the next scheduled quiet window (0 = none).
+    Dnd { snoozed_until: i64, start: i64, end: i64 }
+    /// Live events were missed (sleep, no network), so unread state needs a re-check.
+    CaughtUp
+}
+
+/// Wakes the window from any thread.
+shareable extern service Bell {
+    /// The window looks at its updates within `ms` milliseconds.
+    fn wake(ms: u32) = "bs_mac_wake";
+}
+
+/// `native/mac.m`: what the window toolkit does not offer. Main thread only.
+extern service Mac {
+    fn attach() -> i32 = "bs_mac_attach";
+    fn next(mut x: f64, mut y: f64, mut into: [u8], mut len: u64) -> i32 = "bs_mac_next";
+    fn frame(mut x: f64, mut y: f64, mut w: f64, mut h: f64, mut display: [u8]) -> i32 = "bs_mac_frame";
+    fn origin(mut x: f64, mut y: f64, h: f64, display: [u8]) -> i32 = "bs_mac_origin";
+    fn visible() -> i32 = "bs_mac_visible";
+    fn denied() -> i32 = "bs_mac_notifications_denied";
+    fn activate() = "bs_mac_activate";
+    fn huddle_browser() -> i32 = "bs_mac_huddle_browser";
+    fn keychain(command: [u8]) -> i32 = "bs_mac_keychain";
+    fn echo(on: i32) = "bs_mac_echo";
+    fn test_drop(x: f64, y: f64, path: [u8]) = "bs_mac_test_drop";
+    fn test_right(x: f64, y: f64) = "bs_mac_test_right";
+}
+
+/// What the network threads share with each other and with the window.
+pub struct Hub {
+    dir: view std.sync.Mutex<Dir>
+    jobs: view std.sync.Channel<Cmd>
+    /// Pictures wait here, so a full page of them never holds up a click.
+    pictures: view std.sync.Channel<Cmd>
+    /// Jobs that mostly sleep to stay within Slack's limits.
+    slow: view std.sync.Channel<Cmd>
+    updates: view std.sync.Channel<Update>
+    base: str
+    user_token: str
+    app_token: str
+    /// The certificates this Mac trusts. Empty in the window's copy, which makes no connections.
+    roots: tls.TrustStore = tls.TrustStore.new()
+    /// Settings and the last known workspace. Other folders are used with a fake server, so tests
+    /// never touch the real data.
+    folder: str
+    cache: str
+    downloads: str
+}
+
+pub fn Hub.emit(h: Hub, move u: Update) needs { Bell } {
+    // Extras can wait a moment and share a redraw; answers to a click cannot.
+    let ms: u32 = match u {
+        .Image { .. } => if h.pictures.len() > 0 { 200 } else { 30 }
+        .Bookmarks { .. } | .Online | .Presence { .. } | .Users(_) | .CustomEmoji(_) | .Dnd { .. } => 150
+        _ => 0
+    }
+    let _ = h.updates.try_send(move u)
+    Bell.wake(ms)
+}
+
+/// Leaves an update for the next time the window wakes (within a minute). Every wake costs a
+/// redraw, so this is for background loads that change nothing visible.
+pub fn Hub.emit_later(h: Hub, move u: Update) { let _ = h.updates.try_send(move u) }
+
+pub fn Hub.send(h: Hub, move c: Cmd) {
+    if c is .FetchImage { .. } { let _ = h.pictures.try_send(move c) }
+    else if c is .PollPresence { .. } { let _ = h.slow.try_send(move c) }
+    else { let _ = h.jobs.try_send(move c) }
+}

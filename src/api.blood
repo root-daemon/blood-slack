@@ -1,0 +1,231 @@
+/// Sign-in tokens and the Slack Web API client.
+///
+/// Acts only as the signed-in user (user token). There is no bot user, so nothing joins or is
+/// invited to any channel.
+namespace slack
+
+pub const API_BASE: str = "https://slack.com/api"
+
+/// Shared with the Rust app, so signing in to one signs in both.
+pub const KEYCHAIN_SERVICE: str = "rust-slack"
+
+/// From the macOS Keychain, or "".
+pub fn keychain_get(service: str, account: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "/usr/bin/security"
+        args: ["find-generic-password", "-s", service.clone(), "-a", account.clone(), "-w"]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 60_000_000_000
+    }
+    try { std.sys.Process.run(cmd)?.stdout.trim() } catch { _ => "" }
+}
+
+/// Loopback only, so a stray variable can never send tokens to another host.
+pub fn api_base() -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var("SLACK_API_BASE") ?? ""
+    if v.starts_with("http://127.0.0.1:") { v } else { API_BASE }
+}
+
+@derive(Show)
+pub enum ApiError {
+    /// Slack answered, but with `ok: false`. Retrying will not help.
+    Slack { method: str, code: str }
+    Net { text: str }
+}
+
+pub fn ApiError.text(e: ApiError) -> str {
+    match e {
+        .Net { text } => text.clone()
+        .Slack { method, code } => friendly(code) ?? "Slack $method: $code"
+    }
+}
+
+pub fn ApiError.is_code(e: ApiError, want: str) -> bool {
+    if e is .Slack { code, .. } { code == want } else { false }
+}
+
+fn friendly(code: str) -> Option<str> {
+    let table: [(str, str); 18] = [
+        ("not_in_channel", "you are not in this channel")
+        ("channel_not_found", "this conversation is not available")
+        ("is_archived", "this channel is archived")
+        ("restricted_action", "your workspace does not allow this")
+        ("msg_too_long", "the message is too long")
+        ("cant_update_message", "this message can no longer be edited")
+        ("edit_window_closed", "this message can no longer be edited")
+        ("cant_delete_message", "this message cannot be deleted")
+        ("name_taken", "that channel name is already taken")
+        ("invalid_name_specials", "channel names use lowercase letters, numbers, - and _")
+        ("invalid_name", "channel names use lowercase letters, numbers, - and _")
+        ("feature_not_enabled", "this workspace does not have this feature")
+        ("already_saved", "already saved")
+        ("token_revoked", "you are signed out of Slack")
+        ("invalid_auth", "you are signed out of Slack")
+        ("account_inactive", "you are signed out of Slack")
+        ("not_authed", "you are signed out of Slack")
+        ("ratelimited", "Slack asked us to slow down")
+    ]
+    for t in table { if t.0 == code { return .Some(t.1.clone()) } }
+    .None
+}
+
+/// `k1=v1&k2=v2`, percent-encoded.
+pub fn form(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for p in pairs {
+        if out.len() > 0 { out.push("&") }
+        push_encoded(mut out, p.0)
+        out.push("=")
+        push_encoded(mut out, p.1)
+    }
+    out
+}
+
+fn push_encoded(mut out: str, s: str) {
+    let b: [u8] = s
+    for c in b {
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '~' { out.push_byte(c) }
+        else { out.push("%"); out.push_hex_u64_upper(c.to_u64(), 2) }
+    }
+}
+
+/// `s` as a JSON string.
+pub fn q(s: str) -> str { std.json.encode(s) }
+
+fn is_safe_token(t: str) -> bool {
+    if t.len() < 10 { return false }
+    let b: [u8] = t
+    for c in b { if !(std.text.is_ascii_alnum(c) || c == '-') { return false } }
+    true
+}
+
+enum Body { Get(str), Json(str), Form(str) }
+
+fn read_answer(method: str, body: [u8]) -> std.json.Value fails { ApiError } {
+    let v = std.json.Value.parse_bytes(body) ?? fail .Net { text: "$method: unexpected answer from Slack" }
+    if jbool(v, "ok") { return v }
+    let code = first_of(jstr(v, "error"), "unknown_error", "")
+    let needed = jstr(v, "needed")
+    if needed != "" { code.push(" (needs $needed)") }
+    fail .Slack { method: method.clone(), code }
+}
+
+fn Hub.call(h: Hub, method: str, token: str, body: Body) -> std.json.Value needs { http.Client, std.sys.Clock } fails { ApiError } {
+    if !is_safe_token(token) { fail .Slack { method: method.clone(), code: "not_authed" } }
+    for _ in 0..5u64 {
+        let url = "${h.base}/$method"
+        let req = match body {
+            .Get(query) => http.ClientRequest.get(if query == "" { url } else { "$url?$query" })
+            .Json(data) => http.ClientRequest.post(url).with_json_body(data)
+            .Form(data) => http.ClientRequest.post(url).with_text_body(data)
+        }
+        let is_form = body is .Form(_)
+        let sent = try {
+            let r = req.with_bearer(token)?
+            if is_form { r = r.with_header("content-type", "application/x-www-form-urlencoded")? }
+            http.Client.execute(r.with_max_response_bytes(64_000_000).with_timeout(http.ClientTimeout { total_ms: 30_000 }))?
+        } catch {
+            _ => fail .Net { text: "no connection to Slack" }
+        }
+        // A 429 was not processed, so it is safe to repeat even for writes.
+        if sent.status == 429 {
+            let wait = std.text.parse_u64(sent.header("retry-after") ?? "") ?? 5
+            std.sys.Clock.sleep(std.time.seconds(std.num.clamp(wait, 1, 60).to_i64()))
+            continue
+        }
+        return read_answer(method, sent.body)?
+    }
+    fail .Net { text: "$method: still rate limited after several tries" }
+}
+
+pub fn Hub.get(h: Hub, method: str, params: Vec<(str, str)>) -> std.json.Value needs { http.Client, std.sys.Clock } fails { ApiError } {
+    h.call(method, h.user_token, .Get(form(params)))?
+}
+
+pub fn Hub.post(h: Hub, method: str, json: str) -> std.json.Value needs { http.Client, std.sys.Clock } fails { ApiError } {
+    h.call(method, h.user_token, .Json(json.clone()))?
+}
+
+/// For the few methods that only accept form encoding.
+pub fn Hub.post_form(h: Hub, method: str, params: Vec<(str, str)>) -> std.json.Value needs { http.Client, std.sys.Clock } fails { ApiError } {
+    h.call(method, h.user_token, .Form(form(params)))?
+}
+
+/// One of several reads made side by side.
+pub struct Ask { method: str, params: Vec<(str, str)> = [] }
+
+/// Connections used at once for a batch.
+const SIDE_BY_SIDE: u64 = 10
+
+fn ask_url(base: str, k: Ask) -> str {
+    let query = form(k.params)
+    if query == "" { "$base/${k.method}" } else { "$base/${k.method}?$query" }
+}
+
+/// Answers to several reads, still as Slack sent them. Each is unpacked when it is needed and let go
+/// again, because together they are large.
+pub struct Answers { asks: Vec<Ask>, bodies: Vec<Option<Vec<u8>>>, down: bool = false }
+
+/// Makes all of these reads at the same time from one thread.
+pub fn Hub.get_all(h: Hub, mut lane: Lane, move asks: Vec<Ask>) -> Answers needs { Net } {
+    let got = h.ask_lane(mut lane, asks)
+    let reqs: Vec<http.ClientRequest> = []
+    if is_safe_token(h.user_token) && got.all({ g => g is .None }) {
+        for k in asks {
+            let url = ask_url(h.base, k)
+            let made: Option<http.ClientRequest> = try { .Some(http.ClientRequest.get(url).with_bearer(h.user_token)?) } catch { _ => .None }
+            if move made is .Some(r) { reqs.push(r.with_max_response_bytes(64_000_000).with_timeout(http.ClientTimeout { total_ms: 30_000 })) }
+        }
+    }
+    if asks.len() > 0 && reqs.len() == asks.len() {
+        got.clear()
+        for r in move http.Client.execute_all(reqs, SIDE_BY_SIDE) {
+            match move r { .Ok(x) => got.push(if x.status == 429 { .None } else { .Some(x.body) }), .Err(_) => got.push(.None) }
+        }
+    }
+    Answers { asks, bodies: got }
+}
+
+/// Answer number `i`. One that did not get through is asked for again on its own, with the usual waits.
+pub fn Hub.answer(h: Hub, mut from: Answers, i: u64) -> std.json.Value needs { http.Client, std.sys.Clock } fails { ApiError } {
+    let method = from.asks[i].method.clone()
+    let body: Option<Vec<u8>> = std.mem.replace(mut from.bodies[i], .None)
+    if move body is .Some(b) { return read_answer(method, b)? }
+    // Once one more try fails too there is no connection, and the rest need not wait for that again.
+    if from.down { fail .Net { text: "no connection to Slack" } }
+    try { h.get(method, from.asks[i].params)? } catch { e => { if e is .Net { .. } { from.down = true }; fail e } }
+}
+
+/// Every page of a listing, following Slack's cursors.
+pub fn Hub.get_pages(h: Hub, method: str, params: Vec<(str, str)>) -> Vec<std.json.Value> needs { http.Client, std.sys.Clock } fails { ApiError } {
+    h.more_pages(method, params, [])?
+}
+
+/// The rest of a listing whose first pages are already here.
+pub fn Hub.more_pages(h: Hub, method: str, params: Vec<(str, str)>, move pages: Vec<std.json.Value>) -> Vec<std.json.Value> needs { http.Client, std.sys.Clock } fails { ApiError } {
+    let cursor = ""
+    if pages.len() > 0 {
+        cursor = jstr2(pages[pages.len() - 1], "response_metadata", "next_cursor")
+        if cursor == "" { return pages }
+    }
+    loop {
+        let query = params.clone()
+        if cursor != "" { query.push(("cursor", cursor.clone())) }
+        let v = h.get(method, query)?
+        let next = jstr2(v, "response_metadata", "next_cursor")
+        pages.push(v)
+        if next == "" || next == cursor { return pages }
+        cursor = next
+    }
+}
+
+pub fn Hub.socket_url(h: Hub) -> str needs { http.Client, std.sys.Clock } fails { ApiError } {
+    jstr(h.call("apps.connections.open", h.app_token, .Form(""))?, "url")
+}
+
+/// Whether `url` may receive the user token.
+pub fn Hub.is_trusted(h: Hub, url: str) -> bool {
+    url.starts_with("https://files.slack.com/") || (h.base != API_BASE && url.starts_with(h.base))
+}

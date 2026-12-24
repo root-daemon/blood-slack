@@ -1,0 +1,68 @@
+/// One HTTP/2 connection to Slack that carries many reads at once. Starting up needs about fifty, and
+/// with one connection there is one handshake and hardly any waiting between them.
+namespace slack
+
+pub struct Lane { socket: Option<http.H2Socket> = .None }
+
+const LANE_MS: u64 = 30_000
+
+fn Hub.open_lane(h: Hub) -> Option<http.H2Socket> needs { Net } {
+    // The fake server in tests only speaks HTTP/1.1.
+    if h.base != API_BASE { return .None }
+    let config = http.H2Config { max_body: 64_000_000, max_buffered: 256_000_000, initial_stream_window: 4_000_000, connection_window: 64_000_000 }
+    try {
+        let url = http.parse_url(h.base)?
+        .Some(http.H2Socket.connect(url, http.H2Policy {}, h.roots, config, after_ms(10_000))?)
+    } catch { _ => .None }
+}
+
+fn status_of(m: http.H2Message) -> str {
+    for f in m.headers { if f.named(":status") { return std.text.from_utf8_lossy(f.value) } }
+    ""
+}
+
+/// Asks for everything at once. An answer is missing when it did not arrive or Slack was too busy.
+fn Hub.ask_lane(h: Hub, mut lane: Lane, asks: Vec<Ask>) -> Vec<Option<Vec<u8>>> needs { Net } {
+    let out: Vec<Option<Vec<u8>>> = [.None for _ in asks]
+    if !is_safe_token(h.user_token) { return out }
+    let taken = std.mem.replace(mut lane.socket, .None)
+    let s = match move taken {
+        .Some(x) => x
+        .None => {
+            let fresh = h.open_lane()
+            match move fresh { .Some(x) => x, .None => return out }
+        }
+    }
+    let good = try {
+        let ids: Map<u32, u64> = Map.new()
+        for i in 0..asks.len() {
+            let m = http.H2Message.request(.Get, http.parse_url(ask_url(h.base, asks[i]))?)?
+            m.headers.push(http.H2Field { never_index: true, ..http.H2Field.new("authorization", "Bearer ${h.user_token}") })
+            ids.insert(s.request(m)?, i)
+        }
+        let until = after_ms(LANE_MS)
+        let left = asks.len()
+        while left > 0 {
+            match move s.next(until)? {
+                .Some(.Message { stream, message }) => {
+                    if ids.remove(stream) is .Some(i) {
+                        left -= 1
+                        if status_of(message) != "429" { out[i] = .Some(message.body) }
+                    }
+                }
+                .Some(.Reset { stream, .. }) => { if ids.remove(stream) is .Some(_) { left -= 1 } }
+                .Some(_) => {}
+                .None => break
+            }
+        }
+        left == 0 && !s.draining()
+    } catch { _ => false }
+    let spare: Option<http.H2Socket> = if good { std.mem.replace(mut lane.socket, .Some(s)) } else { .Some(s) }
+    if move spare is .Some(x) { http.H2Socket.close(move x) }
+    out
+}
+
+fn close_lane(move lane: Lane) needs { Net } {
+    let Lane { socket } = move lane
+    if move socket is .Some(s) { http.H2Socket.close(move s) }
+}

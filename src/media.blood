@@ -1,0 +1,86 @@
+/// Pictures and file transfers.
+namespace slack
+
+const MAX_IMAGE_BYTES: u64 = 25_000_000
+
+pub struct Picture { w: u32, h: u32, rgba: Vec<u8> }
+
+@overflow(wrap)
+fn hash_hex(s: str) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    let b: [u8] = s
+    for c in b { h = (h ^ c.to_u64()) * 0x100000001b3 }
+    std.text.fmt_hex_u64(h, 16)
+}
+
+/// Downloads and downsizes a picture so its longer side is at most `max_px`.
+pub fn Hub.fetch_picture(h: Hub, url: str, max_px: u32) -> Option<Picture> needs { http.Client, std.sys.Fs } {
+    let private = h.is_trusted(url)
+    if !private && !url.starts_with("https://") { return .None }
+    // Photos and emoji are public and small, so keep them on disk. Shared files stay in memory.
+    let dir = h.cache.clone()
+    let path = "$dir/${hash_hex(url)}"
+    if !private {
+        let saved: Vec<u8> = std.sys.Fs.read(path) ?? []
+        if saved.len() > 0 { if decode_picture(saved, max_px) is .Some(p) { return .Some(p) } }
+    }
+    let bytes = h.download_bytes(url, private, MAX_IMAGE_BYTES)?
+    if !private && bytes.len() < 1_000_000 {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write(path, bytes.clone())?
+        } catch { std.sys.IoError { .. } => {} }
+    }
+    decode_picture(bytes, max_px)
+}
+
+fn Hub.download_bytes(h: Hub, url: str, private: bool, limit: u64) -> Option<Vec<u8>> needs { http.Client } {
+    try {
+        let req = http.ClientRequest.get(url).with_max_response_bytes(limit).with_timeout(http.ClientTimeout { total_ms: 3_600_000 })
+        if private { req = req.with_bearer(h.user_token)? }
+        let r = http.Client.execute(req)?.filter_status_ok()?
+        .Some(r.body)
+    } catch { _ => .None }
+}
+
+fn decode_picture(bytes: [u8], max_px: u32) -> Option<Picture> {
+    let img = image.decode(bytes, image.Caps.default()) ?? return .None
+    let long = std.num.max(img.w, img.h)
+    if long == 0 { return .None }
+    if long > max_px {
+        let w = std.num.max(img.w.to_u64() * max_px.to_u64() / long.to_u64(), 1).to_u32()
+        let hh = std.num.max(img.h.to_u64() * max_px.to_u64() / long.to_u64(), 1).to_u32()
+        img = image.resample(img, w, hh, .Bilinear) ?? return .None
+    }
+    .Some(Picture { w: img.w, h: img.h, rgba: img.pixels })
+}
+
+/// File names come from other people, so they must not be able to leave the folder.
+pub fn safe_name(name: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in name.trim().chars() {
+        if out.len() == 0 && c == '.' { continue }
+        if n >= 180 { break }
+        if c == '/' || c == ':' || c == '\\' || c < 32 || c == 127 { out.push("_") } else { out.push_char(c) }
+        n += 1
+    }
+    if out == "" { "file" } else { out }
+}
+
+/// Saves a Slack file to Downloads without ever overwriting: `a.png`, then `a (1).png`.
+pub fn Hub.save_file(h: Hub, url: str, name: str) -> str needs { http.Client, std.sys.Fs } fails { ApiError } {
+    if !h.is_trusted(url) { fail .Net { text: "Download failed: this file is not stored in Slack" } }
+    let bytes = h.download_bytes(url, true, 2_000_000_000) ?? fail .Net { text: "Download failed" }
+    let clean = safe_name(name)
+    let dot = clean.rfind(".") ?? clean.len()
+    if dot == 0 { dot = clean.len() }
+    for i in 0..1000u64 {
+        let leaf = if i == 0 { clean.clone() } else { "${clean[0..dot]} ($i)${clean[dot..clean.len()]}" }
+        let path = "${h.downloads}/$leaf"
+        if std.sys.Fs.exists(path) ?? true { continue }
+        try { std.sys.Fs.write(path, bytes.clone())? } catch { std.sys.IoError { .. } => fail .Net { text: "Download failed: could not save to Downloads" } }
+        return path
+    }
+    fail .Net { text: "Download failed: too many files with the same name" }
+}

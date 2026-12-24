@@ -1,0 +1,162 @@
+/// What the app remembers between launches, readable only by the user.
+namespace slack
+
+@derive(std.Json)
+pub struct SavedChannel {
+    id: str
+    name: str
+    kind: Kind
+    topic: str
+    members: Vec<str>
+    last_activity: f64
+    last_read: str
+}
+
+/// Last known people and conversations, so the window is useful before Slack answers.
+@derive(std.Json)
+pub struct Snapshot { me: str, space: Workspace, users: Map<str, User>, channels: Vec<SavedChannel> }
+
+@derive(std.Json)
+pub struct Prefs {
+    theme: u8 = 0
+    last_channel: str = ""
+    starred: Vec<str> = []
+    muted: Vec<str> = []
+    drafts: Map<str, str> = Map.new()
+    recent_emoji: Vec<str> = []
+    notifications_off: bool = false
+    /// The window's place, relative to `display`.
+    x: f64 = 0.0
+    y: f64 = 0.0
+    w: f64 = 1240.0
+    h: f64 = 800.0
+    display: str = ""
+}
+
+
+/// `folder` is the app's own folder. Writes to a temporary file first, so a crash never leaves half a file.
+fn save_text(folder: str, name: str, text: [u8]) needs { std.sys.Fs } {
+    let path = "$folder/$name"
+    try {
+        if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, 0o700)? }
+        let tmp = "$path.tmp"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .Truncate, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn load_snapshot(folder: str) -> Option<Snapshot> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read("$folder/workspace.json") ?? return .None
+    try { .Some(std.json.decode_bytes<Snapshot>(text)?) } catch { _ => .None }
+}
+
+pub fn save_snapshot(folder: str, s: Snapshot) needs { std.sys.Fs } { save_text(folder, "workspace.json", std.json.encode(s)) }
+
+pub fn load_prefs(folder: str) -> Prefs needs { std.sys.Fs } {
+    let text = std.sys.Fs.read("$folder/prefs.json") ?? return Prefs {}
+    std.json.decode_bytes<Prefs>(text) ?? Prefs {}
+}
+
+pub fn save_prefs(folder: str, p: Prefs) needs { std.sys.Fs } { save_text(folder, "prefs.json", std.json.encode(p)) }
+
+pub fn forget_saved(folder: str) needs { std.sys.Fs } {
+    for name in ["workspace.json", "prefs.json", "fonts.json", "roots"] { std.sys.Fs.remove("$folder/$name") ?? () }
+}
+
+// -- Things that are slow to work out and rarely change --------------------------------------------
+
+/// Changes when macOS is updated.
+fn system_stamp() -> str needs { std.sys.Fs } { file_stamp("/System/Library/CoreServices/SystemVersion.plist") }
+
+fn file_stamp(path: str) -> str needs { std.sys.Fs } {
+    try { let s = std.sys.Fs.stat(path)?; "${s.len}:${s.modified.ns}:${s.inode};" } catch { std.sys.IoError { .. } => "-;" }
+}
+
+@derive(std.Json)
+struct SavedFonts { stamp: str, ascii: Vec<f32>, chars: Vec<u32>, widths: Vec<f32> }
+
+/// Measuring every character takes 40 ms, so the answers are kept until macOS changes.
+pub fn load_fonts(folder: str) -> Fonts needs { std.sys.Fs } {
+    let f = Fonts {}
+    let text = std.sys.Fs.read("$folder/fonts.json") ?? return f
+    let s = std.json.decode_bytes<SavedFonts>(text) ?? return f
+    if s.stamp != system_stamp() || s.ascii.len() != Fonts.ascii_len() || s.chars.len() != s.widths.len() { return f }
+    for i in 0..s.chars.len() { f.wide.insert(s.chars[i], s.widths[i]) }
+    f.ascii = s.ascii.clone()
+    f
+}
+
+pub fn save_fonts(folder: str, f: Fonts) needs { std.sys.Fs } {
+    save_text(folder, "fonts.json", std.json.encode(SavedFonts { stamp: system_stamp(), ascii: f.ascii.clone(), chars: f.wide.keys(), widths: f.wide.values() }))
+}
+
+const ROOTS_MAX_AGE: i64 = 86_400
+
+/// The trust store depends on macOS and on certificates added for the whole Mac. Settings made for
+/// one user are not in a file that can be watched, so the copy is also only good for a day.
+fn roots_stamp() -> str needs { std.sys.Fs } {
+    let out = system_stamp()
+    for p in ["/System/Library/Keychains/SystemRootCertificates.keychain", "/System/Library/Keychains/SystemTrustSettings.plist", "/Library/Keychains/System.keychain"] { out.push(file_stamp(p)) }
+    out
+}
+
+fn put_list(mut b: std.bytes.Bytes, list: Vec<Vec<u8>>) {
+    b.push_u32_le(list.len().to_u32())
+    for x in list { b.push_u32_le(x.len().to_u32()); b.push_bytes(x) }
+}
+
+fn take_u32(b: [u8], mut at: u64) -> Option<u32> {
+    if b.len() < 4 || at > b.len() - 4 { return .None }
+    let v = b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+    at += 4
+    .Some(v)
+}
+
+fn take_list(b: [u8], mut at: u64) -> Option<Vec<Vec<u8>>> {
+    let n = take_u32(b, mut at)?
+    if n > 4096 { return .None }
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..n {
+        let len = take_u32(b, mut at)?.to_u64()
+        if len > b.len() - at { return .None }
+        out.push(b[at..at + len].to_vec())
+        at += len
+    }
+    .Some(out)
+}
+
+fn bytes_of(s: str) -> Vec<u8> { let b: [u8] = s; b.to_vec() }
+
+pub fn encode_roots(stamp: str, certs: Vec<Vec<u8>>, denied: Vec<Vec<u8>>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    put_list(mut b, [bytes_of(stamp)])
+    put_list(mut b, certs)
+    put_list(mut b, denied)
+    b
+}
+
+/// The saved certificates, or nothing when they were saved for another `stamp` or are damaged.
+pub fn decode_roots(b: [u8], stamp: str) -> Option<std.sys.RootSource> {
+    let at: u64 = 0
+    let head = take_list(b, mut at)?
+    if head.len() != 1 || head[0] != bytes_of(stamp) { return .None }
+    let certs = take_list(b, mut at)?
+    let denied = take_list(b, mut at)?
+    if at != b.len() || certs.len() == 0 { return .None }
+    .Some(std.sys.RootSource.Der { certs, ca_only: true, denied })
+}
+
+pub fn load_roots(folder: str) -> Option<std.sys.RootSource> needs { std.sys.Fs, std.sys.Clock } {
+    let path = "$folder/roots"
+    let saved = try { std.sys.Fs.stat(path)?.modified.ns / 1_000_000_000 } catch { std.sys.IoError { .. } => return .None }
+    let age = now_secs() - saved
+    if age < 0 || age > ROOTS_MAX_AGE { return .None }
+    let b: Vec<u8> = std.sys.Fs.read(path) ?? return .None
+    decode_roots(b, roots_stamp())
+}
+
+pub fn save_roots(folder: str, r: std.sys.RootSource) needs { std.sys.Fs } {
+    if r is .Der { certs, ca_only, denied } { if ca_only { save_text(folder, "roots", encode_roots(roots_stamp(), certs, denied)) } }
+}

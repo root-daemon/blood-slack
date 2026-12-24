@@ -1,0 +1,434 @@
+/// People and conversations, and turning Slack JSON into UI models.
+namespace slack
+
+pub struct Group { handle: str, mine: bool }
+
+pub struct Dir {
+    me: str = ""
+    team_id: str = ""
+    users: Map<str, User> = Map.new()
+    channel_names: Map<str, str> = Map.new()
+    groups: Map<str, Group> = Map.new()
+    /// Every conversation already handed to the UI, including DMs.
+    known: Set<str> = Set.new()
+}
+
+pub fn Dir.user_name(d: Dir, id: view str) -> str {
+    if d.users.get_view_str(id) is .Some(u) { u.name.clone() } else { "" }
+}
+
+pub fn Dir.channel_name(d: Dir, id: view str) -> str {
+    d.channel_names.get_cloned_str(id) ?? ""
+}
+
+pub fn Dir.group_name(d: Dir, id: view str) -> str {
+    if d.groups.get_view_str(id) is .Some(g) { g.handle.clone() } else { "" }
+}
+
+/// Longest unambiguous user whose name prefixes `text`: (user id, matched byte length).
+pub fn Dir.match_user(d: Dir, text: view str) -> Option<(str, u64)> {
+    let best = ""
+    let best_len: u64 = 0
+    let ambiguous = false
+    for u in d.users.values_view() {
+        if u.deleted { continue }
+        for pass in 0..2u64 {
+            let len = prefix_len(text, if pass == 0 { u.name } else { u.handle })
+            if len == 0 || len < best_len { continue }
+            if len == best_len {
+                if best != u.id { ambiguous = true }
+            } else {
+                best = u.id.clone()
+                best_len = len
+                ambiguous = false
+            }
+        }
+    }
+    // Two people share this name: leave plain text rather than ping the wrong one.
+    if best_len == 0 || ambiguous { .None } else { .Some((best, best_len)) }
+}
+
+/// Longest channel whose name prefixes `text`: (channel id, matched byte length).
+pub fn Dir.match_channel(d: Dir, text: view str) -> Option<(str, u64)> {
+    let best = ""
+    let best_len: u64 = 0
+    d.channel_names.for_each { id, name =>
+        let len = prefix_len(text, name)
+        if len > best_len { best = id.clone(); best_len = len }
+    }
+    if best_len == 0 { .None } else { .Some((best, best_len)) }
+}
+
+/// Byte length of `name` at the start of `text` (any case, whole word), or 0.
+fn prefix_len(text: view str, name: view str) -> u64 {
+    let at: u64 = 0
+    for n in name.chars() {
+        if at >= text.len() { return 0 }
+        let c = text.decode_char(at)
+        if c.c != n && std.text.lower_char(c.c) != std.text.lower_char(n) { return 0 }
+        at += c.len
+    }
+    if at < text.len() {
+        let next = text.decode_char(at).c
+        if std.text.is_alphanumeric(next) || next == '_' || next == '-' { return 0 }
+    }
+    at
+}
+
+fn photo_url(p: std.json.Value, a: str, b: str, c: str) -> str { first_of(jstr(p, a), jstr(p, b), jstr(p, c)) }
+
+/// Adds or refreshes a person; returns their id, or "" when `v` is not a user.
+pub fn Dir.add_user(mut d: Dir, v: std.json.Value) -> str {
+    let id = jstr(v, "id")
+    if id == "" { return "" }
+    let real = first_of(jstr2(v, "profile", "real_name"), jstr(v, "real_name"), "")
+    let handle = first_of(jstr(v, "name"), id, "")
+    let shown = jstr2(v, "profile", "display_name")
+    let name = if shown != "" { shown } else { first_of(real, handle, "") }
+    let online = if d.users.get_view_str(id) is .Some(u) { u.online } else { false }
+    let user = User {
+        id: id.clone()
+        initials: initials(name)
+        real_name: first_of(real, name, "")
+        name
+        handle
+        avatar_color: avatar_color(id)
+        tz_label: jstr(v, "tz_label")
+        tz_offset: jnum(v, "tz_offset")
+        is_bot: jbool(v, "is_bot") || id == "USLACKBOT"
+        deleted: jbool(v, "deleted")
+        online
+    }
+    if v.get_view("profile") is .Some(p) {
+        user.title = unescape(jstr(p, "title"))
+        user.status_text = unescape(jstr(p, "status_text"))
+        let e = jstr(p, "status_emoji")
+        if e != "" { user.status_emoji = emoji_for(e.trim_matches(":")) }
+        user.avatar = photo_url(p, "image_72", "image_48", "image_192")
+        user.avatar_large = photo_url(p, "image_512", "image_192", "image_72")
+        user.in_huddle = jstr(p, "huddle_state") == "in_a_huddle"
+    }
+    d.users.insert(id.clone(), user)
+    id
+}
+
+/// Builds the sidebar entry. `None` for conversations not worth showing (deactivated users).
+pub fn Dir.conversation(d: Dir, v: std.json.Value) -> Option<Conversation> {
+    let id = jstr(v, "id")
+    if id == "" { return .None }
+    let is_im = jbool(v, "is_im")
+    if is_im && jbool(v, "is_user_deleted") { return .None }
+    let members: Vec<str> = []
+    let name = ""
+    let kind = Kind.Public
+    if is_im {
+        kind = .Dm
+        let peer = jstr(v, "user")
+        if peer == "" { return .None }
+        name = first_of(d.user_name(peer), "Unknown", "")
+        if peer == d.me { name.push(" (you)") }
+        members.push(peer)
+    } else if jbool(v, "is_mpim") {
+        kind = .GroupDm
+        // Group DMs are named `mpdm-alice--bob--carol-1`.
+        let raw = first_of(jstr(v, "name"), id, "")
+        if raw.starts_with("mpdm-") { raw = raw[5..raw.len()].clone() }
+        let b: [u8] = raw
+        let end = b.len()
+        while end > 0 && b[end - 1] >= '0' && b[end - 1] <= '9' { end -= 1 }
+        if end > 0 && b[end - 1] == '-' { raw = raw[0..end - 1].clone() }
+        let names: Vec<str> = []
+        for handle in raw.split("--") {
+            let found = false
+            for u in d.users.values_view() {
+                if u.handle == handle {
+                    found = true
+                    members.push(u.id.clone())
+                    if u.id != d.me { names.push(u.name.clone()) }
+                    break
+                }
+            }
+            if !found { names.push(handle.clone()) }
+        }
+        name = std.text.join(names, ", ")
+    } else {
+        kind = if jbool(v, "is_private") { .Private } else { .Public }
+        name = first_of(jstr(v, "name"), id, "")
+    }
+    let count = jnum(v, "num_members").to_u32()
+    .Some(Conversation {
+        id
+        name
+        kind
+        topic: d.line(jstr2(v, "topic", "value"))
+        purpose: d.line(jstr2(v, "purpose", "value"))
+        created: jnum(v, "created")
+        member_count: if count > 0 { count } else { members.len().to_u32() }
+        members
+        last_read: jstr(v, "last_read")
+    })
+}
+
+/// Slack text squeezed onto one plain line.
+pub fn Dir.line(d: Dir, text: view str) -> str { plain_text(to_ui(text, d)).replace("\n", " ") }
+
+pub fn Dir.message(d: Dir, v: std.json.Value, channel_id: str) -> Option<Message> needs { std.sys.Clock } { d.message_at(v, channel_id, jstr(v, "ts")) }
+
+/// A message whose Slack time `id` is known from elsewhere.
+pub fn Dir.message_at(d: Dir, v: std.json.Value, channel_id: str, id: str) -> Option<Message> needs { std.sys.Clock } {
+    if id == "" { return .None }
+    let subtype = jstr(v, "subtype")
+    let user_id = first_of(jstr(v, "user"), jstr(v, "bot_id"), "unknown")
+    let author = ""
+    let is_bot = false
+    let known = false
+    if d.users.get_view_str(user_id) is .Some(u) {
+        known = true
+        is_bot = u.is_bot
+        author = u.name.clone()
+    }
+    let icon = ""
+    if !known || is_bot {
+        author = first_of(jstr(v, "username"), author, jstr2(v, "bot_profile", "name"))
+        if v.get_view("icons") is .Some(i) { icon = photo_url(i, "image_72", "image_64", "image_48") }
+        if icon == "" && v.get_view("bot_profile") is .Some(p) {
+            if p.get_view("icons") is .Some(i) { icon = photo_url(i, "image_72", "image_64", "image_48") }
+        }
+    }
+    if author == "" { author = first_of(jstr2(v, "user_profile", "display_name"), jstr2(v, "user_profile", "real_name"), "Unknown") }
+    let ts = ts_num(id)
+    let when = time_and_day(ts.to_i64())
+    let (text, interactive) = d.body(v)
+    let raw = jstr(v, "text")
+    let thread = jstr(v, "thread_ts")
+    let huddle: Option<Huddle> = .None
+    if v.get_view("room") is .Some(r) {
+        if r.is_object() {
+            let people = jstrs(r, "participants")
+            huddle = .Some(Huddle {
+                active: !jbool(r, "has_ended") && jnum(r, "date_end") == 0
+                participants: if people.len() > 0 { people } else { jstrs(r, "participant_history") }
+                started: jnum(r, "date_start")
+                ended: jnum(r, "date_end")
+            })
+        }
+    }
+    let files: Vec<FileInfo> = []
+    if v.get_view("files") is .Some(fs) {
+        for i in 0..fs.len() {
+            if fs.at_view(i) is .Some(f) { if file_info(f) is .Some(x) { files.push(x.clone()) } }
+        }
+    }
+    let edited = if v.get_view("edited") is .Some(e) { e.is_object() } else { false }
+    .Some(Message {
+        parent_id: if thread != id && subtype != "thread_broadcast" { thread } else { "" }
+        id: id.clone()
+        ts
+        channel_id: channel_id.clone()
+        initials: initials(author)
+        author
+        color: avatar_color(user_id)
+        icon
+        text
+        time: when.0.clone()
+        date: when.1.clone()
+        reply_count: jnum(v, "reply_count").to_u32()
+        reply_users: jstrs(v, "reply_users")
+        latest_reply: jstr(v, "latest_reply")
+        reactions: d.reactions(v)
+        files
+        attachments: d.attachments(v)
+        huddle
+        edited
+        is_bot: is_bot || (!known && jstr(v, "bot_id") != "")
+        notice: is_notice(subtype)
+        mentions_me: d.mentions_me(raw) || (d.me != "" && jstr(v, "parent_user_id") == d.me)
+        interactive
+        user_id
+    })
+}
+
+/// True when Slack would highlight this text for me.
+pub fn Dir.mentions_me(d: Dir, raw: view str) -> bool {
+    if d.me == "" || !raw.contains("<") { return false }
+    if raw.contains("<@${d.me}") || raw.contains("<!here") || raw.contains("<!channel") || raw.contains("<!everyone") { return true }
+    let from: u64 = 0
+    while raw.find_sub_in(from, raw.len(), "<!subteam^") is .Some(at) {
+        let start = at + 10
+        let end = raw.skip_bytes(start, { c => c != '>' && c != '|' })
+        if d.groups.get_view_str(raw[start..end]) is .Some(g) { if g.mine { return true } }
+        from = end
+    }
+    false
+}
+
+fn Dir.reactions(d: Dir, v: std.json.Value) -> Vec<Reaction> {
+    let out: Vec<Reaction> = []
+    if v.get_view("reactions") is .Some(rs) {
+        for i in 0..rs.len() {
+            let .Some(r) = rs.at_view(i) else { break }
+            let users = jstrs(r, "users")
+            let kind = jstr(r, "name")
+            if kind == "" { continue }
+            out.push(Reaction { kind, count: std.num.max(jnum(r, "count"), 1).to_u32(), mine: users.contains(d.me), users })
+        }
+    }
+    out
+}
+
+fn image_dims(f: std.json.Value, url: str, w: str, h: str) -> ImageRef {
+    ImageRef { url: jstr(f, url), w: jnum(f, w).to_u32(), h: jnum(f, h).to_u32() }
+}
+
+fn first_image(move all: Vec<ImageRef>) -> ImageRef {
+    for i in move all { if i.ok() { return i } }
+    ImageRef {}
+}
+
+pub fn file_info(f: std.json.Value) -> Option<FileInfo> {
+    // Deleted or not shared with this user.
+    let mode = jstr(f, "mode")
+    if mode == "tombstone" || mode == "hidden_by_limit" { return .None }
+    let mime = jstr(f, "mimetype")
+    let original = if mime.starts_with("image/") { image_dims(f, "url_private", "original_w", "original_h") } else { ImageRef {} }
+    let poster = if mime.starts_with("video/") { ImageRef { url: jstr(f, "thumb_video"), w: 640, h: 360 } } else { ImageRef {} }
+    .Some(FileInfo {
+        id: jstr(f, "id")
+        name: unescape(first_of(jstr(f, "title"), jstr(f, "name"), "file"))
+        kind: first_of(jstr(f, "pretty_type"), jstr(f, "filetype"), "File")
+        size: jnum(f, "size").to_u64()
+        permalink: jstr(f, "permalink")
+        download_url: first_of(jstr(f, "url_private_download"), jstr(f, "url_private"), "")
+        thumb: first_image([
+            image_dims(f, "thumb_480", "thumb_480_w", "thumb_480_h")
+            image_dims(f, "thumb_360", "thumb_360_w", "thumb_360_h")
+            original.clone()
+            poster
+        ])
+        full: first_image([
+            image_dims(f, "thumb_1024", "thumb_1024_w", "thumb_1024_h")
+            image_dims(f, "thumb_960", "thumb_960_w", "thumb_960_h")
+            image_dims(f, "thumb_720", "thumb_720_w", "thumb_720_h")
+            original
+        ])
+        created: jnum(f, "created")
+        user_id: jstr(f, "user")
+    })
+}
+
+fn or_num(n: i64, d: u32) -> u32 { if n > 0 { n.to_u32() } else { d } }
+
+fn hex_color(s: str) -> u32 {
+    let n: u32 = 0
+    let b: [u8] = s
+    if b.len() == 0 { return 0x5B5E63 }
+    for c in b {
+        if c == '#' { continue }
+        let d = std.text.ascii_lower(c)
+        let x = if d >= '0' && d <= '9' { d - '0' } else if d >= 'a' && d <= 'f' { d - 'a' + 10 } else { return 0x5B5E63 }
+        n = (n & 0xFFFFF) * 16 + x.to_u32()
+    }
+    n
+}
+
+fn Dir.attachments(d: Dir, v: std.json.Value) -> Vec<Attachment> {
+    let out: Vec<Attachment> = []
+    let .Some(all) = v.get_view("attachments") else { return out }
+    for i in 0..all.len() {
+        let .Some(a) = all.at_view(i) else { break }
+        let text: Vec<str> = []
+        push_some(mut text, to_ui(jstr(a, "pretext"), d))
+        push_some(mut text, to_ui(jstr(a, "text"), d))
+        if text.len() == 0 {
+            if a.get_view("blocks") is .Some(b) { { let (t, _) = blocks_to_ui(b, d)
+push_some(mut text, t) } }
+            else if a.get_view("message_blocks") is .Some(mb) {
+                if mb.at_view(0) is .Some(m0) {
+                    if m0.get_view("message") is .Some(m) {
+                        if m.get_view("blocks") is .Some(b) { { let (t, _) = blocks_to_ui(b, d)
+push_some(mut text, t) } }
+                    }
+                }
+            }
+        }
+        if a.get_view("fields") is .Some(fs) {
+            for k in 0..fs.len() {
+                if fs.at_view(k) is .Some(f) {
+                    let t = jstr(f, "title")
+                    let value = to_ui(jstr(f, "value"), d)
+                    text.push(if t != "" { "*$t* $value" } else { value })
+                }
+            }
+        }
+        if !jbool(a, "is_msg_unfurl") { push_some(mut text, to_ui(jstr(a, "footer"), d)) }
+        let url = first_of(jstr(a, "title_link"), jstr(a, "from_url"), "")
+        let image = if jstr(a, "image_url") != "" {
+            ImageRef { url: jstr(a, "image_url"), w: or_num(jnum(a, "image_width"), 480), h: or_num(jnum(a, "image_height"), 270) }
+        } else if jstr(a, "thumb_url") != "" {
+            ImageRef { url: jstr(a, "thumb_url"), w: or_num(jnum(a, "thumb_width"), 160), h: or_num(jnum(a, "thumb_height"), 160) }
+        } else { ImageRef {} }
+        let one = Attachment {
+            color: hex_color(jstr(a, "color"))
+            service: jstr(a, "service_name")
+            author: jstr(a, "author_name")
+            title: d.line(jstr(a, "title"))
+            title_url: if is_openable_url(url) { url } else { "" }
+            text: std.text.join(text, "\n")
+            image
+        }
+        if one.title == "" && one.text == "" && !one.image.ok() {
+            one.text = to_ui(jstr(a, "fallback"), d)
+            if one.text == "" { continue }
+        }
+        out.push(one)
+    }
+    out
+}
+
+fn Dir.body(d: Dir, v: std.json.Value) -> (str, bool) {
+    let text = jstr(v, "text")
+    if v.get_view("blocks") is .Some(blocks) {
+        // People's own messages carry the same content in `text`; only app layouts need blocks.
+        let app_layout = false
+        for i in 0..blocks.len() {
+            if blocks.at_view(i) is .Some(b) { if jstr(b, "type") != "rich_text" { app_layout = true } }
+        }
+        if blocks.len() > 0 && (app_layout || text == "") {
+            let (body, interactive) = blocks_to_ui(blocks, d)
+            if body != "" { return (body, interactive) }
+        }
+    }
+    (to_ui(text, d), false)
+}
+
+fn is_notice(s: str) -> bool {
+    if s == "" { return false }
+    for e in ["_join", "_leave", "_topic", "_purpose", "_name", "_archive", "_unarchive", "_convert_to_private"] {
+        if s.ends_with(e) { return true }
+    }
+    s == "pinned_item" || s == "bot_add" || s == "bot_remove" || s == "tombstone"
+}
+
+pub fn is_unread(m: Message, read: f64, me: str) -> bool {
+    !m.notice && m.user_id != me && m.parent_id == "" && m.is_sent() && m.ts > read
+}
+
+/// (unread, mentions). Slack reports counts for DMs only; elsewhere, count what is newer than
+/// `last_read`.
+pub fn count_unread(ch: std.json.Value, messages: Vec<Message>, me: str) -> (u32, u32) {
+    let read = ts_num(jstr(ch, "last_read"))
+    let open = if ch.get_view("is_open") is .Some(o) { o.as_bool() ?? true } else { true }
+    let unread: u32 = 0
+    let mentions: u32 = 0
+    for m in messages {
+        if is_unread(m, read, me) {
+            unread += 1
+            if m.mentions_me { mentions += 1 }
+        }
+    }
+    // Never opened, or closed by the user: Slack does not show these as unread.
+    if read == 0.0 || !open { unread = 0 }
+    if ch.get_view("unread_count_display") is .Some(n) { unread = (n.as_u64() ?? 0).to_u32() }
+    if jbool(ch, "is_im") || jbool(ch, "is_mpim") { mentions = unread }
+    (unread, std.num.min(mentions, unread))
+}

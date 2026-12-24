@@ -1,0 +1,880 @@
+/// Real Slack backend: Web API for reads and writes, Socket Mode for live events.
+namespace slack
+
+const HISTORY_LIMIT: str = "50"
+/// Enough to show unread counts and make the first open instant.
+const BACKFILL_LIMIT: str = "20"
+/// Loaded at full speed on launch; the rest trickle in within Slack's ~50 calls a minute.
+const BACKFILL_BURST: u64 = 20
+const BACKFILL_SPACING_MS: i64 = 1300
+const BACKFILL_GROUP: u64 = 4
+const SOCKET_IDLE_MS: u64 = 20_000
+
+/// Everything the network threads use.
+pub bundle Net = { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Bell }
+
+fn sleep_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// A deadline on the monotonic clock.
+fn after_ms(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1_000_000 }
+
+/// Runs jobs until the app closes. Several of these run side by side.
+pub fn work(h: Hub, from: std.sync.Channel<Cmd>) needs { Net } {
+    loop {
+        let job = from.recv() ?? break
+        let prefix = failure_prefix(job)
+        try { h.handle(job)? } catch {
+            e => h.emit(.Error(if prefix == "" { e.text() } else { "$prefix: ${e.text()}" }))
+        }
+    }
+}
+
+fn failure_prefix(c: Cmd) -> str {
+    match c {
+        .UploadFiles { .. } => "Upload failed"
+        .Edit { .. } => "Edit failed"
+        .Delete { .. } => "Delete failed"
+        .SaveForLater { .. } => "Save for later"
+        .SetStatus { .. } => "Status not changed"
+        .Join { .. } => "Could not join"
+        .Leave { .. } => "Could not leave"
+        .CreateChannel { .. } => "Channel not created"
+        .OpenDm { .. } => "Could not open the conversation"
+        .Schedule { .. } => "Not scheduled"
+        _ => ""
+    }
+}
+
+// -- Starting up ------------------------------------------------------------------------------
+
+/// Signs in, loads people and conversations, fills in recent messages, then runs the slow jobs.
+pub fn connect(h: Hub) needs { Net, std.tasks.Tasks } {
+    let lane = Lane {}
+    let ok = h.catch_up(mut lane)
+    close_lane(move lane)
+    if ok { work(h, h.slow) }
+}
+
+/// False when Slack refused, which trying again would not change.
+fn Hub.catch_up(h: Hub, mut lane: Lane) -> bool needs { Net, std.tasks.Tasks } {
+    let wait: i64 = 2
+    let order: Vec<str> = []
+    loop {
+        try {
+            order = h.initial_sync(mut lane)?
+            break
+        } catch {
+            e => {
+                h.emit(.Error(e.text()))
+                if e is .Slack { .. } { return false }
+            }
+        }
+        sleep_ms(wait * 1000)
+        wait = std.num.min(wait * 2, 60)
+    }
+    let burst = std.num.min(order.len(), BACKFILL_BURST)
+    h.backfill(mut lane, order[0..burst].to_vec(), false)
+    let at = burst
+    while at < order.len() {
+        // In small groups at the same pace: fewer wake-ups for the same number of calls.
+        let end = std.num.min(at + BACKFILL_GROUP, order.len())
+        sleep_ms(BACKFILL_SPACING_MS * (end - at).to_i64())
+        h.backfill(mut lane, order[at..end].to_vec(), true)
+        at = end
+    }
+    true
+}
+
+/// Loads identity, people and conversations. Returns conversation ids in backfill order.
+fn Hub.initial_sync(h: Hub, mut lane: Lane) -> Vec<str> needs { Net, std.tasks.Tasks } fails { ApiError } {
+    // People first from the last run, so messages opened during the sync show real names.
+    let activity: Map<str, f64> = Map.new()
+    if load_snapshot(h.folder) is .Some(saved) {
+        for c in saved.channels { activity.insert(c.id.clone(), c.last_activity) }
+        h.dir.with { mut d =>
+            if d.users.len() == 0 {
+                d.me = saved.me.clone()
+                d.users = saved.users.clone()
+                for c in saved.channels { if !c.kind.is_dm() { d.channel_names.insert(c.id.clone(), c.name.clone()) } }
+            }
+        }
+    }
+    // Everything Slack needs to be asked at the start, all at once.
+    let people: Vec<(str, str)> = [("limit", "200")]
+    let rooms: Vec<(str, str)> = [("types", "public_channel,private_channel,mpim,im"), ("exclude_archived", "true"), ("limit", "200")]
+    let got = h.get_all(mut lane, [
+        Ask { method: "auth.test" }
+        Ask { method: "users.list", params: people.clone() }
+        Ask { method: "users.conversations", params: rooms.clone() }
+        Ask { method: "usergroups.list", params: [("include_users", "true")] }
+        Ask { method: "team.info" }
+        Ask { method: "emoji.list" }
+        Ask { method: "dnd.info" }
+    ])
+    let auth = h.answer(mut got, 0)?
+    let me = jstr(auth, "user_id")
+    if me == "" { fail .Net { text: "auth.test: no user" } }
+    let team = first_of(jstr(auth, "team"), "Slack", "")
+    let domain = jstr(auth, "url").replace("https://", "").trim_matches("/")
+    let space = Workspace { id: jstr(auth, "team_id"), short_name: initials(team), name: team, domain }
+    h.dir.with { mut d =>
+        d.me = me.clone()
+        d.team_id = space.id.clone()
+    }
+    let first_users = h.answer(mut got, 1)?
+    let first_convs = h.answer(mut got, 2)?
+    let users = h.more_pages("users.list", people, [first_users])?
+    let convs = h.more_pages("users.conversations", rooms, [first_convs])?
+    let groups = h.answer(mut got, 3) ?? std.json.Value.Null
+    let info = h.answer(mut got, 4) ?? std.json.Value.Null
+    if info.get_view("team") is .Some(t) {
+        if t.get_view("icon") is .Some(i) {
+            let url = first_of(jstr(i, "image_88"), jstr(i, "image_68"), "")
+            if !jbool(i, "image_default") && url != "" { space.icon = url }
+        }
+    }
+    h.emit_later(.Work(space))
+    try { h.emit_later(.CustomEmoji(emoji_map(h.answer(mut got, 5)?))) } catch { _ => {} }
+    try { h.emit_later(quiet_hours(h.answer(mut got, 6)?)) } catch { _ => {} }
+    let (synced, order) = h.dir.with { mut d =>
+        for page in users {
+            if page.get_view("members") is .Some(list) {
+                for i in 0..list.len() { if list.at_view(i) is .Some(u) { let _ = d.add_user(u) } }
+            }
+        }
+        if groups.get_view("usergroups") is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(g) = list.at_view(i) else { break }
+                d.groups.insert(jstr(g, "id"), Group { handle: jstr(g, "handle"), mine: jstrs(g, "users").contains(me) })
+            }
+        }
+        // Most recently active first; `updated` (milliseconds) is only a rough hint.
+        let recent: Vec<(i64, str)> = []
+        for page in convs {
+            let .Some(list) = page.get_view("channels") else { continue }
+            for i in 0..list.len() {
+                let .Some(c) = list.at_view(i) else { break }
+                let id = jstr(c, "id")
+                let hint = jnum(c, "updated") / 1000
+                if activity.get_cloned_str(id) is .Some(a) { hint = a.to_i64() }
+                let _ = d.known.insert(id.clone())
+                let name = jstr(c, "name")
+                if name != "" && !jbool(c, "is_mpim") { d.channel_names.insert(id.clone(), name) }
+                recent.push((hint, id))
+            }
+        }
+        recent.sort_by { a, b => b.0.cmp(a.0) }
+        let channels: Vec<Conversation> = []
+        let shown: Set<str> = Set.new()
+        for page in convs {
+            let .Some(list) = page.get_view("channels") else { continue }
+            for i in 0..list.len() {
+                let .Some(c) = list.at_view(i) else { break }
+                if d.conversation(c) is .Some(x) {
+                    let _ = shown.insert(x.id.clone())
+                    channels.push(x.clone())
+                }
+            }
+        }
+        let order = [r.1.clone() for r in recent if shown.contains(r.1)]
+        (Update.Synced { me: me.clone(), users: d.users.clone(), channels }, order)
+    }
+    h.emit(synced)
+    order
+}
+
+fn Hub.load_emoji(h: Hub) needs { Net } { h.emit(.CustomEmoji(emoji_map(h.get("emoji.list", []) ?? return))) }
+
+/// Custom emoji and their pictures, with aliases followed.
+fn emoji_map(v: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let .Some(all) = v.get_view("emoji") else { return out }
+    if all is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let name = std.buf.get<str>(keys, i).clone()
+            let value = jstr(all, name)
+            for _ in 0..5u64 {
+                if !value.starts_with("alias:") { break }
+                value = jstr(all, value[6..value.len()].clone())
+            }
+            if value != "" && !value.starts_with("alias:") { out.insert(name, value) }
+        }
+    }
+    out
+}
+
+fn Hub.load_dnd(h: Hub) needs { Net } { h.emit(quiet_hours(h.get("dnd.info", []) ?? return)) }
+
+fn quiet_hours(v: std.json.Value) -> Update {
+    let on = jbool(v, "dnd_enabled")
+    .Dnd {
+        snoozed_until: if jbool(v, "snooze_enabled") { jnum(v, "snooze_endtime") } else { 0 }
+        start: if on { jnum(v, "next_dnd_start_ts") } else { 0 }
+        end: if on { jnum(v, "next_dnd_end_ts") } else { 0 }
+    }
+}
+
+// -- Reading conversations --------------------------------------------------------------------
+
+/// Slack returns newest first; the UI wants oldest first.
+fn Hub.parse_messages(h: Hub, raw: std.json.Value, key: str, id: str) -> Vec<Message> needs { std.sys.Clock } {
+    let out: Vec<Message> = []
+    let .Some(list) = raw.get_view(key) else { return out }
+    h.dir.with { mut d =>
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(m) { if d.message(m, id) is .Some(x) { out.push(x.clone()) } }
+        }
+    }
+    sort_messages(mut out)
+    out
+}
+
+pub fn sort_messages(mut ms: Vec<Message>) {
+    let sorted = true
+    for i in 1..std.num.max(ms.len(), 1) { if ms[i - 1].ts > ms[i].ts { sorted = false } }
+    if !sorted { ms.sort_by { a, b => if a.ts < b.ts { .Less } else if a.ts > b.ts { .Greater } else { .Equal } } }
+}
+
+fn note_missing(d: Dir, m: std.json.Value, mut missing: Set<str>) {
+    let author = jstr(m, "user")
+    if (author.starts_with("U") || author.starts_with("W")) && !d.users.contains_str(author) { let _ = missing.insert(author) }
+    let text = jstr(m, "text")
+    let from: u64 = 0
+    while text.find_sub_in(from, text.len(), "<@") is .Some(at) {
+        let end = text.skip_bytes(at + 2, { c => c != '>' && c != '|' })
+        let id = text[at + 2..end].clone()
+        if id != "" && !d.users.contains_str(id) { let _ = missing.insert(id) }
+        from = end
+    }
+}
+
+/// Looks up people missing from `users.list`, such as Slack Connect guests.
+fn Hub.learn(h: Hub, raw: std.json.Value) needs { Net } {
+    let missing: Set<str> = Set.new()
+    h.dir.with { mut d =>
+        if raw.is_array() {
+            for i in 0..raw.len() { if raw.at_view(i) is .Some(m) { note_missing(d, m, mut missing) } }
+        } else { note_missing(d, raw, mut missing) }
+    }
+    let learned: Vec<User> = []
+    let n: u64 = 0
+    for id in missing.items() {
+        if n == 20 { break }
+        n += 1
+        let v = h.get("users.info", [("user", id.clone())]) ?? std.json.Value.Null
+        h.dir.with { mut d =>
+            let ok = if v.get_view("user") is .Some(u) { d.add_user(u) != "" } else { false }
+            // Remember failures too, otherwise every message retries the lookup.
+            if !ok { d.users.insert(id.clone(), User { id: id.clone(), name: "Unknown", initials: "?", avatar_color: avatar_color(id) }) }
+            if d.users.get_view_str(id) is .Some(u) { learned.push(u.to_owned()) }
+        }
+    }
+    if learned.len() > 0 { h.emit(.Users(learned)) }
+}
+
+fn Hub.learn_in(h: Hub, v: std.json.Value, key: str) needs { Net } { if v.get_view(key) is .Some(list) { h.learn(list) } }
+
+/// Opens a conversation: its newest messages, without unread counts.
+fn Hub.load_channel(h: Hub, id: str) needs { Net } fails { ApiError } {
+    let history = h.get("conversations.history", [("channel", id.clone()), ("limit", HISTORY_LIMIT)])?
+    h.learn_in(history, "messages")
+    let messages = h.parse_messages(history, "messages", id)
+    h.emit(.ChannelLoaded { id: id.clone(), messages, counted: false, unread: 0, mentions: 0, last_read: "", has_older: jbool(history, "has_more") })
+}
+
+/// Recent messages and unread counts for conversations that are not on screen, fetched together and
+/// shown together. `trickle` is for ones nobody is waiting for.
+fn Hub.backfill(h: Hub, mut lane: Lane, ids: Vec<str>, trickle: bool) needs { Net } {
+    let asks: Vec<Ask> = []
+    for id in ids {
+        asks.push(Ask { method: "conversations.history", params: [("channel", id.clone()), ("limit", BACKFILL_LIMIT)] })
+        asks.push(Ask { method: "conversations.info", params: [("channel", id.clone())] })
+    }
+    let got = h.get_all(mut lane, asks)
+    let me = h.me()
+    let news = false
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let history = h.answer(mut got, i * 2) ?? continue
+        h.learn_in(history, "messages")
+        let messages = h.parse_messages(history, "messages", id)
+        let has_older = jbool(history, "has_more")
+        let (counted, unread, mentions, last_read) = (false, 0u32, 0u32, "")
+        let info = h.answer(mut got, i * 2 + 1) ?? std.json.Value.Null
+        if info.get_view("channel") is .Some(c) {
+            let n = count_unread(c, messages, me)
+            counted = true
+            unread = n.0
+            mentions = n.1
+            last_read = jstr(c, "last_read")
+        }
+        if !trickle || !counted || unread > 0 { news = true }
+        h.emit_later(.ChannelLoaded { id: id.clone(), messages, counted, unread, mentions, last_read, has_older })
+    }
+    if news { Bell.wake(60) }
+}
+
+fn Hub.load_thread(h: Hub, id: str, parent: str) needs { Net } fails { ApiError } {
+    let pages = h.get_pages("conversations.replies", [("channel", id.clone()), ("ts", parent.clone()), ("limit", "200")])?
+    let replies: Vec<Message> = []
+    let head: Option<Message> = .None
+    for p in pages {
+        h.learn_in(p, "messages")
+        for m in move h.parse_messages(p, "messages", id) {
+            if m.id == parent { head = .Some(m) } else { replies.push(m) }
+        }
+    }
+    sort_messages(mut replies)
+    h.emit(.ThreadLoaded { id: id.clone(), parent: head, parent_id: parent.clone(), replies })
+}
+
+fn Hub.load_around(h: Hub, id: str, ts: str) needs { Net } fails { ApiError } {
+    let older = h.get("conversations.history", [("channel", id.clone()), ("latest", ts.clone()), ("inclusive", "true"), ("limit", "30")])?
+    // With `oldest`, Slack returns the page right after it.
+    let newer = h.get("conversations.history", [("channel", id.clone()), ("oldest", ts.clone()), ("limit", "30")])?
+    h.learn_in(older, "messages")
+    h.learn_in(newer, "messages")
+    let messages = h.parse_messages(older, "messages", id)
+    messages.append_move(h.parse_messages(newer, "messages", id))
+    h.emit(.AroundLoaded { id: id.clone(), messages, has_older: jbool(older, "has_more"), has_newer: jbool(newer, "has_more") })
+}
+
+// -- Commands ---------------------------------------------------------------------------------
+
+fn Hub.me(h: Hub) -> str { h.dir.with { d => d.me.clone() } }
+
+fn Hub.knows(h: Hub, id: str) -> bool { h.dir.with { d => d.known.contains_str(id) } }
+
+fn Hub.slack_text(h: Hub, text: str, mentions: Vec<Mention>) -> str { h.dir.with { d => to_slack(text, mentions, d) } }
+
+fn Hub.do_post(h: Hub, method: str, body: str) needs { Net } fails { ApiError } { let _ = h.post(method, body)? }
+
+fn Hub.handle(h: Hub, move cmd: Cmd) needs { Net } fails { ApiError } {
+    match move cmd {
+        .OpenChannel { id } => h.load_channel(id)?
+        .Backfill { ids } => { let lane = Lane {}; h.backfill(mut lane, ids, false); close_lane(move lane) }
+        .LoadAround { id, ts } => h.load_around(id, ts)?
+        .LoadOlder { id, before } => {
+            let v = h.get("conversations.history", [("channel", id.clone()), ("latest", before), ("limit", HISTORY_LIMIT)])?
+            h.learn_in(v, "messages")
+            let messages = h.parse_messages(v, "messages", id)
+            h.emit(.OlderLoaded { id, messages, has_older: jbool(v, "has_more") })
+        }
+        .LoadThread { id, parent } => h.load_thread(id, parent)?
+        .MarkRead { id, ts } => h.do_post("conversations.mark", "{\"channel\":${q(id)},\"ts\":${q(ts)}}")?
+        .Send { temp_id, message } => h.send_message(temp_id, message)
+        .Schedule { message, post_at } => {
+            let body = "{\"channel\":${q(message.channel_id)},\"text\":${q(h.slack_text(message.text, message.mentions))},\"post_at\":$post_at${thread_part(message.parent_id)}}"
+            h.do_post("chat.scheduleMessage", body)?
+            h.emit(.Info("Scheduled for ${short_when(post_at)}"))
+            h.list_scheduled()?
+        }
+        .ListScheduled => h.list_scheduled()?
+        .DeleteScheduled { id, scheduled_id } => {
+            h.do_post("chat.deleteScheduledMessage", "{\"channel\":${q(id)},\"scheduled_message_id\":${q(scheduled_id)}}")?
+            h.list_scheduled()?
+        }
+        .UploadFiles { files, message } => h.upload(files, message)?
+        .Edit { id, ts, text, mentions } => h.do_post("chat.update", "{\"channel\":${q(id)},\"ts\":${q(ts)},\"text\":${q(h.slack_text(text, mentions))}}")?
+        .Delete { id, ts } => {
+            h.do_post("chat.delete", "{\"channel\":${q(id)},\"ts\":${q(ts)}}")?
+            h.emit(.Deleted { id, ts })
+        }
+        .React { id, ts, name, add } => h.react(id, ts, name, add)?
+        .Pin { id, ts, add } => {
+            h.do_post(if add { "pins.add" } else { "pins.remove" }, "{\"channel\":${q(id)},\"timestamp\":${q(ts)}}")?
+            h.emit(.Info(if add { "Pinned" } else { "Unpinned" }))
+            h.load_hits(.Pins(id))
+        }
+        .LoadHits { list } => h.load_hits(list)
+        .SaveForLater { id, ts } => {
+            h.do_post("todos.create", "{\"channel_id\":${q(id)},\"message_ts\":${q(ts)}}")?
+            h.emit(.Info("Saved for later"))
+        }
+        .CompleteLater { todo_id } => {
+            h.do_post("todos.update", "{\"todo_id\":${q(todo_id)},\"status\":\"completed\"}")?
+            h.emit(.LaterDone { todo_id })
+        }
+        .LoadFiles { id } => {
+            let params: Vec<(str, str)> = [("count", "60")]
+            if id != "" { params.push(("channel", id.clone())) }
+            let v = h.get("files.list", params)?
+            let files: Vec<FileInfo> = []
+            if v.get_view("files") is .Some(fs) {
+                for i in 0..fs.len() { if fs.at_view(i) is .Some(f) { if file_info(f) is .Some(x) { files.push(x.clone()) } } }
+            }
+            h.emit(.Files { id, files })
+        }
+        .LoadBookmarks { id } => h.load_bookmarks(id)
+        .LoadMembers { id } => {
+            let users: Vec<str> = []
+            for p in h.get_pages("conversations.members", [("channel", id.clone()), ("limit", "200")])? { users.append_move(jstrs(p, "members")) }
+            h.emit(.Members { id, users })
+        }
+        .LoadCanvas { file_id } => {
+            let v = h.post("canvases.getContent", "{\"canvas_id\":${q(file_id)}}")?
+            h.emit(.Canvas { file_id, markdown: jstr(v, "content") })
+        }
+        .Download { url, name } => h.emit(.Downloaded(h.save_file(url, name)?))
+        .FetchImage { url, max_px } => {
+            if h.fetch_picture(url, max_px) is .Some(p) { h.emit(.Image { url, w: p.w, h: p.h, rgba: p.rgba.clone() }) }
+            else { h.emit(.Image { url, w: 0, h: 0, rgba: [] }) }
+        }
+        .PollPresence { users } => {
+            for id in users {
+                let v = h.get("users.getPresence", [("user", id.clone())]) ?? std.json.Value.Null
+                let online = jstr(v, "presence") == "active"
+                let changed = h.dir.with { mut d =>
+                    match d.users.index_of_str_opt(id) {
+                        .Some(i) => {
+                            let was = d.users.values_view()[i].online
+                            d.users.with_value_mut(i) { mut u => u.online = online }
+                            was != online
+                        }
+                        .None => false
+                    }
+                }
+                if jstr(v, "presence") != "" && changed { h.emit(.Presence { user: id.clone(), online }) }
+                sleep_ms(BACKFILL_SPACING_MS)
+            }
+        }
+        .SetStatus { emoji, text, expires } => {
+            let e = if emoji == "" && text == "" { "" } else { ":${emoji.trim_matches(":")}:" }
+            h.do_post("users.profile.set", "{\"profile\":{\"status_text\":${q(text)},\"status_emoji\":${q(e)},\"status_expiration\":$expires}}")?
+            let me = h.me()
+            let v = h.get("users.info", [("user", me.clone())])?
+            if v.get_view("user") is .Some(u) {
+                let users: Vec<User> = []
+                h.dir.with { mut d =>
+                    let _ = d.add_user(u)
+                    if d.users.get_view_str(me) is .Some(x) { users.push(x.to_owned()) }
+                }
+                h.emit(.Users(users))
+            }
+        }
+        .SetAway { away } => {
+            h.do_post("users.setPresence", "{\"presence\":\"${if away { "away" } else { "auto" }}\"}")?
+            h.emit(.Presence { user: h.me(), online: !away })
+        }
+        .Snooze { minutes } => {
+            let failed: Option<ApiError> = .None
+            try {
+                let _ = if minutes == 0 { h.post_form("dnd.endSnooze", [])? } else { h.post_form("dnd.setSnooze", [("num_minutes", "$minutes")])? }
+            } catch { e => { if !e.is_code("snooze_not_active") { failed = .Some(e) } } }
+            h.load_dnd()
+            if move failed is .Some(e) { fail e }
+        }
+        .OpenDm { users } => {
+            let v = h.post("conversations.open", "{\"users\":${q(std.text.join(users, ","))}}")?
+            h.show_channel(jstr2(v, "channel", "id"))?
+        }
+        .BrowseChannels => h.browse()?
+        .Join { id } => {
+            h.do_post("conversations.join", "{\"channel\":${q(id)}}")?
+            h.show_channel(id)?
+        }
+        .Leave { id } => {
+            h.do_post("conversations.leave", "{\"channel\":${q(id)}}")?
+            h.forget(id)
+        }
+        .CreateChannel { name, private } => {
+            let v = h.post("conversations.create", "{\"name\":${q(name)},\"is_private\":$private}")?
+            h.show_channel(jstr2(v, "channel", "id"))?
+        }
+        .SetTopic { id, topic } => h.do_post("conversations.setTopic", "{\"channel\":${q(id)},\"topic\":${q(topic)}}")?
+        .MeMessage { id, text } => h.do_post("chat.meMessage", "{\"channel\":${q(id)},\"text\":${q(text)}}")?
+    }
+}
+
+fn thread_part(parent: str) -> str { if parent == "" { "" } else { ",\"thread_ts\":${q(parent)}" } }
+
+fn Hub.send_message(h: Hub, temp_id: str, m: Outgoing) needs { Net } {
+    let extra = if m.parent_id == "" { "" } else { "${thread_part(m.parent_id)},\"reply_broadcast\":${m.broadcast}" }
+    let id = m.channel_id.clone()
+    try {
+        let v = h.post("chat.postMessage", "{\"channel\":${q(id)},\"text\":${q(h.slack_text(m.text, m.mentions))}$extra}")?
+        let ts = jstr(v, "ts")
+        let made: Option<Message> = .None
+        if v.get_view("message") is .Some(raw) { made = h.dir.with { d => d.message_at(raw, id, ts) } }
+        if move made is .Some(x) {
+            if !m.broadcast { x.parent_id = m.parent_id.clone() }
+            h.emit(.Sent { id, temp_id: temp_id.clone(), message: x })
+        } else {
+            h.emit(.SendFailed { id, temp_id: temp_id.clone(), error: "Slack sent back an unexpected answer" })
+        }
+    } catch { e => h.emit(.SendFailed { id: m.channel_id.clone(), temp_id: temp_id.clone(), error: e.text() }) }
+}
+
+fn Hub.list_scheduled(h: Hub) needs { Net } fails { ApiError } {
+    let v = h.post("chat.scheduledMessages.list", "{\"limit\":100}")?
+    let out: Vec<Scheduled> = []
+    if v.get_view("scheduled_messages") is .Some(list) {
+        h.dir.with { d =>
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(s) {
+                    out.push(Scheduled { id: jstr(s, "id"), channel_id: jstr(s, "channel_id"), post_at: jnum(s, "post_at"), text: d.line(jstr(s, "text")) })
+                }
+            }
+        }
+    }
+    h.emit(.ScheduledList(out))
+}
+
+fn Hub.upload(h: Hub, files: Vec<Upload>, m: Outgoing) needs { Net } fails { ApiError } {
+    let done: Vec<str> = []
+    for f in files {
+        let (name, data) = match f {
+            .Bytes { name, data } => (name.clone(), data.clone())
+            .Path(p) => {
+                let bytes = std.sys.Fs.read(p) ?? fail .Net { text: "could not read the file" }
+                let cut = p.rfind("/") ?? 0
+                (p[std.num.min(cut + 1, p.len())..p.len()].clone(), bytes)
+            }
+        }
+        if data.len() == 0 { fail .Net { text: "$name is empty" } }
+        let v = h.post_form("files.getUploadURLExternal", [("filename", name.clone()), ("length", "${data.len()}")])?
+        let url = jstr(v, "upload_url")
+        let id = jstr(v, "file_id")
+        if url == "" || id == "" { fail .Net { text: "Slack did not accept $name" } }
+        try {
+            let req = http.ClientRequest.post(url).with_bytes_body(data).with_timeout(http.ClientTimeout { total_ms: 3_600_000 })
+            let _ = http.Client.execute(req.with_header("content-type", "application/octet-stream")?)?.filter_status_ok()?
+        } catch { _ => fail .Net { text: "$name was not sent" } }
+        done.push("{\"id\":${q(id)},\"title\":${q(name)}}")
+    }
+    let comment = if m.text == "" { "" } else { ",\"initial_comment\":${q(h.slack_text(m.text, m.mentions))}" }
+    h.do_post("files.completeUploadExternal", "{\"files\":[${std.text.join(done, ",")}],\"channel_id\":${q(m.channel_id)}$comment${thread_part(m.parent_id)}}")?
+    h.emit(.Info("Uploaded"))
+}
+
+fn Hub.react(h: Hub, id: str, ts: str, name: str, add: bool) needs { Net } fails { ApiError } {
+    let failed: Option<ApiError> = .None
+    try {
+        h.do_post(if add { "reactions.add" } else { "reactions.remove" }, "{\"channel\":${q(id)},\"timestamp\":${q(ts)},\"name\":${q(name)}}")?
+    } catch { e => { if !e.is_code("already_reacted") && !e.is_code("no_reaction") { failed = .Some(e) } } }
+    // The window already shows the change, so a failure has to take it back.
+    h.emit(.ReactionChanged { id: id.clone(), ts: ts.clone(), kind: name.clone(), user: h.me(), added: add == (failed is .None) })
+    if move failed is .Some(e) { fail e }
+}
+
+// -- Lists --------------------------------------------------------------------------------------
+
+fn Hub.load_hits(h: Hub, move list: HitList) needs { Net } {
+    try {
+        let hits = match list {
+            .Search(q) => h.search(q, "score")?
+            .Mentions => h.search("<@${h.me()}>", "timestamp")?
+            .Threads => h.my_threads()?
+            .Later => h.later()?
+            .Pins(id) => h.pins(id)?
+        }
+        h.emit(.Hits { list, hits, error: "" })
+    } catch { e => h.emit(.Hits { list, hits: [], error: e.text() }) }
+}
+
+/// `thread_ts` from a permalink's query string, or "".
+pub fn thread_of(link: view str) -> str {
+    let query = link.find_sub_in(0, link.len(), "?") ?? return ""
+    let at = link.find_sub_in(query, link.len(), "thread_ts=") ?? return ""
+    let end = link.skip_bytes(at + 10, { c => c != '&' })
+    link[at + 10..end].clone()
+}
+
+fn Hub.search(h: Hub, query: str, sort: str) -> Vec<Hit> needs { Net } fails { ApiError } {
+    let v = h.get("search.messages", [("query", query.clone()), ("count", "50"), ("sort", sort.clone())])?
+    let out: Vec<Hit> = []
+    let .Some(box) = v.get_view("messages") else { return out }
+    let .Some(list) = box.get_view("matches") else { return out }
+    h.learn(list)
+    h.dir.with { d =>
+        for i in 0..list.len() {
+            let .Some(m) = list.at_view(i) else { break }
+            let .Some(ch) = m.get_view("channel") else { continue }
+            let id = jstr(ch, "id")
+            let made = d.message(m, id)
+            if move made is .Some(x) {
+                x.parent_id = ""
+                let t = thread_of(jstr(m, "permalink"))
+                let name = jstr(ch, "name")
+                let person = d.user_name(name)
+                out.push(Hit {
+                    channel_name: if person != "" { person } else if jbool(ch, "is_mpim") { "Group message" } else { "#$name" }
+                    channel_id: id
+                    thread_ts: if t == x.id { "" } else { t }
+                    message: x
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Slack has no call for "threads you follow", so this finds the ones you wrote in.
+fn Hub.my_threads(h: Hub) -> Vec<Hit> needs { Net } fails { ApiError } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<Hit> = []
+    for hit in move h.search("from:me is:thread", "timestamp")? {
+        let ts = if hit.thread_ts != "" { hit.thread_ts.clone() } else { hit.message.id.clone() }
+        if out.len() == 20 || !seen.insert("${hit.channel_id}$ts") { continue }
+        let v = h.get("conversations.replies", [("channel", hit.channel_id.clone()), ("ts", ts.clone()), ("limit", "1")]) ?? continue
+        h.learn_in(v, "messages")
+        let ms = h.parse_messages(v, "messages", hit.channel_id)
+        if ms.len() == 0 { continue }
+        hit.message = ms[0].clone()
+        hit.thread_ts = ts
+        out.push(hit)
+    }
+    out.sort_by { a, b =>
+        let (x, y) = (ts_num(a.message.latest_reply), ts_num(b.message.latest_reply))
+        if x > y { .Less } else if x < y { .Greater } else { .Equal }
+    }
+    out
+}
+
+fn Hub.later(h: Hub) -> Vec<Hit> needs { Net } fails { ApiError } {
+    let v = h.post("todos.list", "{\"status\":\"pending\",\"sort_by\":\"date_created\",\"sort_direction\":\"desc\",\"limit\":50}")?
+    let out: Vec<Hit> = []
+    let .Some(list) = v.get_view("todos") else { return out }
+    h.dir.with { d =>
+        for i in 0..list.len() {
+            let .Some(t) = list.at_view(i) else { break }
+            let id = jstr(t, "channel_id")
+            let ts = first_of(jstr(t, "message_ts"), "${jnum(t, "date_created")}", "")
+            let when = time_and_day(ts_num(ts).to_i64())
+            let name = d.channel_name(id)
+            let thread = thread_of(jstr(t, "permalink"))
+            out.push(Hit {
+                channel_name: if name == "" { "" } else { "#$name" }
+                message: Message { ts: ts_num(ts), channel_id: id.clone(), text: to_ui(jstr(t, "title"), d), time: when.0.clone(), date: when.1.clone(), id: ts.clone() }
+                channel_id: id
+                thread_ts: if thread == ts { "" } else { thread }
+                todo_id: jstr(t, "id")
+            })
+        }
+    }
+    out
+}
+
+fn Hub.pins(h: Hub, id: str) -> Vec<Hit> needs { Net } fails { ApiError } {
+    let v = h.get("pins.list", [("channel", id.clone())])?
+    let out: Vec<Hit> = []
+    let .Some(list) = v.get_view("items") else { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { h.learn_in(x, "message") } }
+    h.dir.with { d =>
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { break }
+            let .Some(raw) = x.get_view("message") else { continue }
+            let made = d.message(raw, id)
+            if move made is .Some(m) {
+                let thread = m.parent_id.clone()
+                m.parent_id = ""
+                out.push(Hit { channel_id: id.clone(), message: m, thread_ts: thread })
+            }
+        }
+    }
+    out
+}
+
+fn Hub.load_bookmarks(h: Hub, id: str) needs { Net } {
+    // Optional decoration, so a failure stays quiet.
+    let v = h.get("bookmarks.list", [("channel_id", id.clone())]) ?? return
+    let out: Vec<Bookmark> = []
+    if v.get_view("bookmarks") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(b) = list.at_view(i) else { break }
+            let url = unescape(jstr(b, "link"))
+            let e = jstr(b, "emoji")
+            if is_openable_url(url) {
+                out.push(Bookmark { title: unescape(jstr(b, "title")), url, emoji: if e == "" { "" } else { reaction_emoji(e.trim_matches(":")) } })
+            }
+        }
+    }
+    h.emit(.Bookmarks { id: id.clone(), bookmarks: out })
+}
+
+// -- Conversations ------------------------------------------------------------------------------
+
+fn Hub.show_channel(h: Hub, id: str) needs { Net } fails { ApiError } {
+    if id == "" { return }
+    if !h.knows(id) { h.add_channel(id)? }
+    h.emit(.OpenConversation { id: id.clone() })
+}
+
+fn Hub.browse(h: Hub) needs { Net } fails { ApiError } {
+    let out: Vec<ChannelInfo> = []
+    let pages = h.get_pages("conversations.list", [("types", "public_channel"), ("exclude_archived", "true"), ("limit", "500")])?
+    h.dir.with { d =>
+        for p in pages {
+            let .Some(list) = p.get_view("channels") else { continue }
+            for i in 0..list.len() {
+                let .Some(c) = list.at_view(i) else { break }
+                let about = first_of(jstr2(c, "purpose", "value"), jstr2(c, "topic", "value"), "")
+                out.push(ChannelInfo { id: jstr(c, "id"), name: jstr(c, "name"), topic: d.line(about), members: jnum(c, "num_members").to_u64(), joined: jbool(c, "is_member") })
+            }
+        }
+    }
+    out.sort_by { a, b => if a.members != b.members { b.members.cmp(a.members) } else { a.name.cmp(b.name) } }
+    h.emit(.Channels(out))
+}
+
+fn Hub.add_channel(h: Hub, id: str) needs { Net } fails { ApiError } {
+    let v = h.get("conversations.info", [("channel", id.clone())])?
+    let .Some(raw) = v.get_view("channel") else { return }
+    h.learn(raw)
+    let made = h.dir.with { mut d =>
+        let _ = d.known.insert(id.clone())
+        let name = jstr(raw, "name")
+        if name != "" && !jbool(raw, "is_mpim") { d.channel_names.insert(id.clone(), name) }
+        d.conversation(raw)
+    }
+    if move made is .Some(c) { h.emit(.ChannelAdded(c)) }
+}
+
+fn Hub.forget(h: Hub, id: str) needs { Bell } {
+    h.dir.with { mut d => let _ = d.known.remove(id) }
+    h.emit(.ChannelRemoved { id: id.clone() })
+}
+
+// -- Live events --------------------------------------------------------------------------------
+
+/// Keeps the live connection open for as long as the app runs.
+pub fn live(h: Hub) needs { Net } {
+    let failures: u64 = 0
+    // Wall clock, because monotonic timers stop while the Mac sleeps.
+    let last_seen = now_secs()
+    let recent: Vec<str> = []
+    loop {
+        let started = now_secs()
+        let clean = false
+        try {
+            h.socket_session(mut last_seen, mut recent)?
+            clean = true
+        } catch {
+            e => {
+                if e is .Slack { .. } {
+                    h.emit(.Error("Live updates are off: ${e.text()}"))
+                    return
+                }
+                h.emit(.Offline)
+            }
+        }
+        failures = if now_secs() - started > 60 { 0 } else { failures + 1 }
+        // Slack asks us to reconnect every few hours; only back off when it keeps failing.
+        if !clean || failures > 3 { sleep_ms(1000 * (1 << std.num.min(failures, 5)).to_i64()) }
+    }
+}
+
+fn Hub.socket_session(h: Hub, mut last_seen: i64, mut recent: Vec<str>) needs { Net } fails { ApiError } {
+    let url = h.socket_url()?
+    let config = http.WsDialConfig { allow_private_ips: h.base != API_BASE, allow_insecure: h.base != API_BASE }
+    // The URL carries a one-time ticket, so keep it out of errors.
+    let ws = http.WsConn.connect_with_roots(url, [], .None, config, h.roots) ?? fail .Net { text: "socket connect failed" }
+    let waiting = false
+    let lost = false
+    loop {
+        let event: Option<http.WsEvent> = .None
+        let quiet = false
+        try { event = ws.next_event(after_ms(SOCKET_IDLE_MS))? } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => { quiet = true }
+            _ => { lost = true }
+        }
+        if lost { break }
+        let text = ""
+        if quiet {
+            // Quiet for a while: make sure the other end is still there.
+            if waiting { lost = true; break }
+            waiting = true
+            try { ws.send_ping([], after_ms(10_000))? } catch { _ => { lost = true } }
+            if lost { break }
+            continue
+        }
+        match move event {
+            .None => { lost = true; break }
+            .Some(.Message(m)) => { if m is .Text(t) { text = t.clone() } }
+            .Some(.Closed(_)) => { lost = true; break }
+            .Some(_) => {}
+        }
+        waiting = false
+        if text != "" {
+            let v = std.json.Value.parse(text) ?? std.json.Value.Null
+            // Ack first: Slack redelivers anything not acknowledged within 3 seconds.
+            let envelope = jstr(v, "envelope_id")
+            if envelope != "" {
+                try { ws.send_text("{\"envelope_id\":${q(envelope)}}", after_ms(10_000))? } catch { _ => { lost = true } }
+                if lost { break }
+            }
+            let kind = jstr(v, "type")
+            if kind == "hello" {
+                h.emit(.Online)
+                // Events sent while we were away are gone, so read them back.
+                if now_secs() - last_seen > 5 { h.emit(.CaughtUp) }
+            } else if kind == "disconnect" {
+                last_seen = now_secs()
+                break
+            } else if kind == "events_api" {
+                if v.get_view("payload") is .Some(p) {
+                    let id = jstr(p, "event_id")
+                    if id == "" || !recent.contains(id) {
+                        recent.push(id)
+                        if recent.len() > 200 { recent.drop_front(100) }
+                        if p.get_view("event") is .Some(ev) { h.handle_event(ev) }
+                    }
+                }
+            }
+        }
+        last_seen = now_secs()
+    }
+    http.WsConn.abort(move ws)
+    if lost { fail .Net { text: "socket closed" } }
+}
+
+fn Hub.handle_event(h: Hub, ev: std.json.Value) needs { Net } {
+    let kind = jstr(ev, "type")
+    let channel = first_of(jstr(ev, "channel"), jstr2(ev, "channel", "id"), "")
+    if kind == "message" { h.message_event(ev, channel) }
+    else if kind == "reaction_added" || kind == "reaction_removed" {
+        h.emit(.ReactionChanged { id: jstr2(ev, "item", "channel"), ts: jstr2(ev, "item", "ts"), kind: jstr(ev, "reaction"), user: jstr(ev, "user"), added: kind == "reaction_added" })
+    } else if kind == "user_change" || kind == "team_join" {
+        if ev.get_view("user") is .Some(u) {
+            let users: Vec<User> = []
+            h.dir.with { mut d =>
+                let id = d.add_user(u)
+                if d.users.get_view_str(id) is .Some(x) { users.push(x.to_owned()) }
+            }
+            h.emit(.Users(users))
+        }
+    } else if kind == "channel_rename" || kind == "group_rename" {
+        let name = jstr2(ev, "channel", "name")
+        if channel == "" || name == "" { return }
+        h.dir.with { mut d => d.channel_names.insert(channel.clone(), name.clone()) }
+        h.emit(.ChannelRenamed { id: channel, name })
+    } else if kind == "channel_archive" || kind == "group_archive" {
+        if channel != "" { h.forget(channel) }
+    } else if kind == "member_joined_channel" || kind == "member_left_channel" {
+        if channel == "" || jstr(ev, "user") != h.me() { return }
+        if kind == "member_left_channel" { h.forget(channel) }
+        else if !h.knows(channel) { h.add_channel(channel) ?? () }
+    } else if kind == "emoji_changed" { h.load_emoji() }
+    else if kind == "dnd_updated" { h.load_dnd() }
+}
+
+fn Hub.message_event(h: Hub, ev: std.json.Value, id: str) needs { Net } {
+    if id == "" { return }
+    let subtype = jstr(ev, "subtype")
+    if subtype == "message_deleted" { h.emit(.Deleted { id: id.clone(), ts: jstr(ev, "deleted_ts") }) }
+    else if subtype == "message_changed" {
+        let .Some(raw) = ev.get_view("message") else { return }
+        h.learn(raw)
+        let made = h.dir.with { d => d.message(raw, id) }
+        if move made is .Some(m) { h.emit(.Changed { id: id.clone(), message: m }) }
+    } else if subtype != "message_replied" {
+        h.learn(ev)
+        if subtype == "channel_topic" || subtype == "group_topic" {
+            h.emit(.TopicChanged { id: id.clone(), topic: h.dir.with { d => d.line(jstr(ev, "topic")) } })
+        }
+        let made = h.dir.with { d => d.message(ev, id) }
+        // A DM or channel that did not exist at startup.
+        if !h.knows(id) { h.add_channel(id) ?? () }
+        if move made is .Some(m) { h.emit(.Received { id: id.clone(), message: m }) }
+    }
+}
