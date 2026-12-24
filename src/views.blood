@@ -860,7 +860,9 @@ const PLAIN_H: f32 = 18.0
 
 fn line_view(a: App, t: Theme, mut v: ui.View<Msg>, l: Line, jumbo: bool) {
     {
-        v.row("t", ui.Box { h: .Fill, align: .Center }) { mut v =>
+        // Roomier than the line, or the toolkit would cut words short whenever the real letters come
+        // out a little wider than the estimate the line was broken with.
+        v.row("t", ui.Box { w: .Fixed(l.w * (if jumbo { 2.2 } else { 1.15 }) + 80.0), h: .Fill, align: .Center }) { mut v =>
             for k in 0..l.runs.len() {
                 let r = l.runs[k]
                 if r.emoji != "" {
