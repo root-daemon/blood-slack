@@ -1,0 +1,44 @@
+/// Dates and times as people read them, in the Mac's time zone.
+namespace slack
+
+fn local_of(secs: i64) -> std.time.DateTime needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: secs * 1_000_000_000 }
+    std.time.local(t) ?? std.time.utc(t)
+}
+
+pub fn now_secs() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// `3:04 PM`
+fn clock_text(t: std.time.TimeOfDay) -> str {
+    let h = t.hour.to_u64()
+    let m = t.minute.to_u64()
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 }
+    "$h12:${if m < 10 { "0" } else { "" }}$m ${if h < 12 { "AM" } else { "PM" }}"
+}
+
+fn day_text(d: std.time.Date, long: bool, year: bool) -> str {
+    let month = if long { std.time.month_long(d.month) } else { std.time.month_short(d.month) }
+    if year { "$month ${d.day.to_u64()}, ${d.year}" } else { "$month ${d.day.to_u64()}" }
+}
+
+/// (`3:04 PM`, `Today`) for a Unix time.
+pub fn time_and_day(secs: i64) -> (str, str) needs { std.sys.Clock } {
+    let at = local_of(secs)
+    let now = local_of(now_secs())
+    (clock_text(at.time), date_label(at.date, now.date))
+}
+
+pub fn date_label(at: std.time.Date, now: std.time.Date) -> str {
+    let days = std.time.days_from_civil(now) - std.time.days_from_civil(at)
+    if days == 0 { "Today" }
+    else if days == 1 { "Yesterday" }
+    else if at.year == now.year { "${std.time.weekday_long(std.time.weekday(at))}, ${day_text(at, true, false)}" }
+    else { day_text(at, true, true) }
+}
+
+/// Short stamp for lists: a time today, otherwise a date.
+pub fn short_when(secs: i64) -> str needs { std.sys.Clock } {
+    let at = local_of(secs)
+    let now = local_of(now_secs())
+    if std.time.days_from_civil(at.date) == std.time.days_from_civil(now.date) { clock_text(at.time) } else { day_text(at.date, false, at.date.year != now.date.year) }
+}

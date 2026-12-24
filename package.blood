@@ -1,0 +1,27 @@
+/// A light Slack client: the Rust Slack app rewritten in Blood.
+Package {
+    name: "slack"
+    src: "src"
+    entry: "slack.main"
+    toolchain: "0.0.21"
+    ffi: Ffi {
+        symbols: ["bs_mac_*"]
+        macos: Link {
+            c_sources: ["native/mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-deprecated-declarations"]
+            frameworks: ["AppKit", "Foundation", "QuartzCore", "UserNotifications"]
+        }
+    }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

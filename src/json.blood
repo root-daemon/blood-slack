@@ -1,0 +1,30 @@
+/// Short ways to read Slack's JSON. A missing key reads as "", 0 or false.
+namespace slack
+
+pub fn jstr(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { if x.as_str_view() is .Some(s) { return s.to_owned() } }
+    ""
+}
+
+pub fn jstr2(v: std.json.Value, a: str, b: str) -> str {
+    if v.get_view(a) is .Some(x) { jstr(x, b) } else { "" }
+}
+
+pub fn jnum(v: std.json.Value, key: str) -> i64 {
+    if v.get_view(key) is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+}
+
+pub fn jbool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+/// The strings in an array.
+pub fn jstrs(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(a) {
+        for i in 0..a.len() {
+            if a.at_view(i) is .Some(x) { if x.as_str_view() is .Some(s) { out.push(s.to_owned()) } }
+        }
+    }
+    out
+}

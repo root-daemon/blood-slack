@@ -1,0 +1,217 @@
+namespace slack
+
+@derive(Eq, Show, std.Json)
+pub struct Workspace { id: str = "", name: str = "", short_name: str = "", domain: str = "", icon: str = "" }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Kind { Public, Private, Dm, GroupDm }
+
+pub fn Kind.is_dm(k: Kind) -> bool { k is .Dm | .GroupDm }
+
+/// Empty text means "none" for every optional string in these models.
+@derive(std.Json)
+pub struct User {
+    id: str
+    /// Display name, as shown on messages.
+    name: str
+    real_name: str = ""
+    handle: str = ""
+    title: str = ""
+    status_emoji: str = ""
+    status_text: str = ""
+    avatar_color: u32 = 0
+    initials: str = ""
+    /// 72 px photo.
+    avatar: str = ""
+    /// 512 px photo for the profile pane.
+    avatar_large: str = ""
+    tz_label: str = ""
+    tz_offset: i64 = 0
+    is_bot: bool = false
+    deleted: bool = false
+    online: bool = false
+    in_huddle: bool = false
+}
+
+@derive(Eq)
+pub struct Reaction {
+    kind: str
+    count: u32
+    mine: bool
+    /// May be shorter than `count` for very popular reactions.
+    users: Vec<str>
+}
+
+@derive(Eq)
+pub struct ImageRef { url: str = "", w: u32 = 0, h: u32 = 0 }
+
+pub fn ImageRef.ok(i: ImageRef) -> bool { i.url.len() > 0 && i.w > 0 && i.h > 0 }
+
+@derive(Eq)
+pub struct FileInfo {
+    id: str = ""
+    name: str = ""
+    /// Human label such as `PDF` or `PNG`.
+    kind: str = ""
+    size: u64 = 0
+    permalink: str = ""
+    download_url: str = ""
+    thumb: ImageRef = ImageRef {}
+    /// Larger rendition for the image viewer.
+    full: ImageRef = ImageRef {}
+    created: i64 = 0
+    user_id: str = ""
+}
+
+/// Link preview or app attachment.
+@derive(Eq)
+pub struct Attachment {
+    color: u32 = 0
+    service: str = ""
+    author: str = ""
+    title: str = ""
+    title_url: str = ""
+    text: str = ""
+    image: ImageRef = ImageRef {}
+}
+
+@derive(Eq)
+pub struct Huddle { active: bool, participants: Vec<str>, started: i64, ended: i64 }
+
+@derive(Copy, Eq, Show)
+pub enum SendState { Sent, Pending, Failed }
+
+pub struct Message {
+    /// Slack timestamp, or `pending-...` until Slack confirms it.
+    id: str
+    ts: f64 = 0.0
+    channel_id: str = ""
+    user_id: str = ""
+    author: str = ""
+    initials: str = ""
+    color: u32 = 0
+    /// Overrides the user photo, for apps that post with their own icon.
+    icon: str = ""
+    /// UI markdown, see `text.blood`.
+    text: str = ""
+    time: str = ""
+    date: str = ""
+    parent_id: str = ""
+    reply_count: u32 = 0
+    reply_users: Vec<str> = []
+    latest_reply: str = ""
+    reactions: Vec<Reaction> = []
+    files: Vec<FileInfo> = []
+    attachments: Vec<Attachment> = []
+    huddle: Option<Huddle> = .None
+    edited: bool = false
+    is_bot: bool = false
+    /// Joined / left / renamed notices, drawn quietly and never counted as unread.
+    notice: bool = false
+    mentions_me: bool = false
+    /// Has buttons or menus that only Slack itself can run.
+    interactive: bool = false
+    state: SendState = .Sent
+}
+
+pub fn Message.is_sent(m: Message) -> bool { m.state is .Sent }
+
+pub struct Conversation {
+    id: str
+    name: str
+    kind: Kind
+    topic: str = ""
+    purpose: str = ""
+    created: i64 = 0
+    members: Vec<str> = []
+    /// Unix seconds of the newest known message; orders DMs.
+    last_activity: f64 = 0.0
+    /// Slack timestamp of the last message the user has read.
+    last_read: str = ""
+    member_count: u32 = 0
+    unread: u32 = 0
+    mentions: u32 = 0
+    has_older: bool = false
+    /// Set while looking at an old part of the conversation, so newer messages are missing.
+    has_newer: bool = false
+    loaded: bool = false
+    messages: Vec<Message> = []
+}
+
+/// The other person in a DM, or "" for anything else.
+pub fn Conversation.peer(c: Conversation, me: str) -> str {
+    if !(c.kind is .Dm) || c.members.len() == 0 { return "" }
+    for id in c.members { if id != me { return id.clone() } }
+    c.members[0].clone()
+}
+
+/// One row in search results, Activity, Threads or Later.
+pub struct Hit {
+    channel_id: str
+    channel_name: str = ""
+    message: Message
+    /// Set when the message lives inside a thread.
+    thread_ts: str = ""
+    /// `todos.*` id for saved items.
+    todo_id: str = ""
+}
+
+pub struct Bookmark { title: str, url: str, emoji: str }
+pub struct ChannelInfo { id: str, name: str, topic: str, members: u64, joined: bool }
+pub struct Scheduled { id: str, channel_id: str, post_at: i64, text: str }
+
+pub fn initials(name: view str) -> str {
+    let words = name.split_whitespace()
+    if words.len() == 0 { return "?" }
+    let out = ""
+    if words.len() == 1 {
+        let n: u64 = 0
+        for c in words[0].chars() {
+            if n < 2 { out.push_char(c) }
+            n += 1
+        }
+    } else {
+        out.push_char(words[0].decode_char(0).c)
+        out.push_char(words[words.len() - 1].decode_char(0).c)
+    }
+    out.upper()
+}
+
+const PALETTE: [u32; 7] = [0x4A154B, 0x1264A3, 0x2BAC76, 0xE01E5A, 0xD99018, 0x2F85A3, 0x6F42C1]
+
+@overflow(wrap)
+pub fn avatar_color(seed: str) -> u32 {
+    let h: u64 = 0
+    let b: [u8] = seed
+    for x in b { h = h * 31 + x.to_u64() }
+    PALETTE[h % 7]
+}
+
+/// Seconds in a Slack timestamp such as `1700000000.000100`; 0 when it is not one.
+pub fn ts_num(ts: str) -> f64 {
+    let b: [u8] = ts
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let scale: u64 = 1
+    let dot = false
+    if b.len() == 0 || b.len() > 24 { return 0.0 }
+    for c in b {
+        if c == '.' && !dot { dot = true; continue }
+        if c < '0' || c > '9' { return 0.0 }
+        let d = (c - '0').to_u64()
+        if dot {
+            if scale < 1_000_000_000 { frac = frac * 10 + d; scale *= 10 }
+        } else {
+            if whole > 100_000_000_000_000 { return 0.0 }
+            whole = whole * 10 + d
+        }
+    }
+    whole.to_f64() + frac.to_f64() / scale.to_f64()
+}
+
+pub fn human_size(n: u64) -> str {
+    if n < 1_000 { "$n B" }
+    else if n < 1_000_000 { "${n / 1_000} KB" }
+    else if n < 1_000_000_000 { "${std.text.fmt_f64_fixed(n.to_f64() / 1000000.0, 1)} MB" }
+    else { "${std.text.fmt_f64_fixed(n.to_f64() / 1000000000.0, 1)} GB" }
+}
