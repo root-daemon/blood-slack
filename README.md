@@ -66,8 +66,8 @@ You need macOS 15 or later on Apple silicon, Xcode's command line tools and
    open "$HOME/Applications/Blood Slack.app"
    ```
 
-`--logout` removes the tokens and the saved workspace. Run one copy at a time, because Slack splits
-live events between connections.
+`--logout` removes the tokens, the saved workspace and the cached pictures of shared files. Run one
+copy at a time, because Slack splits live events between connections.
 
 ## Your data
 
@@ -77,6 +77,10 @@ live events between connections.
   readable only by you. Messages are not saved to disk; profile photos and emoji are cached.
 - The Mac's trusted certificates are saved there for up to a day, because reading them at every launch
   is slow. If you stop trusting a certificate, the app can take that long to notice.
+- Pictures of files shared in Slack (the previews shown in messages) are cached in
+  `~/Library/Caches/local.blood-slack/files`, readable only by you, so scrolling back or opening the app
+  again does not download them again. Only the picture is kept, never message text. The oldest go once the
+  folder passes 200 MB.
 
 ## How it is built
 
