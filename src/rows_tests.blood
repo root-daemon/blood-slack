@@ -109,6 +109,7 @@ fn let_find(a: App, i: u64, id: str) -> Option<u64> { a.chans[i].messages.find_i
 
 test "rows made again for changed messages equal rows made from scratch" {
     let patched: u64 = 0
+    let healed: u64 = 0
     for seed in 0..12u64 {
         let a = sample()
         let clock: u64 = 100000
@@ -136,7 +137,34 @@ test "rows made again for changed messages equal rows made from scratch" {
                 if e != "" { assert "seed $seed step $step ops$ops stick ${a.feed.stick}: $e" == "" }
             }
         }
+        healed += a.healed
     }
     // Most steps take the short way, or this test proves nothing about it.
     assert patched > 500
+    // Every change was noted, so the check of rows on screen never had to step in.
+    assert healed == 0
+}
+
+test "a change no one noted is caught and every row made again" {
+    let a = sample()
+    let i = a.find("C1") ?? 0
+    let n = a.chans[i].messages.len()
+    // On screen: edited in place, with no event and no note.
+    a.chans[i].messages[n - 1].text = "changed behind the rows' back"
+    a.sync()
+    assert a.healed == 1 && rows_differ(mut a) == ""
+    // Off screen at the top: found by the rolling check within a few frames.
+    a.chans[i].messages[2].reactions = [Reaction { kind: "eyes", count: 1, mine: false, users: ["U2"] }]
+    let frames: u64 = 0
+    while a.healed == 1 && frames < 20 { a.sync(); frames += 1 }
+    assert a.healed == 2 && rows_differ(mut a) == ""
+    // Added in the middle without a note, then a noted change at the end: the short way sees the
+    // messages around the change moved and makes every row instead.
+    let extra = a.chans[i].messages[10].clone()
+    extra.id = "1.5"
+    extra.text = "slipped in"
+    a.chans[i].messages.insert(5, extra) ?? ()
+    a.set_reaction("C1", a.chans[i].messages[n].id.clone(), "tada", "U2", true)
+    a.sync()
+    assert rows_differ(mut a) == "" && a.touched.len() == 0
 }

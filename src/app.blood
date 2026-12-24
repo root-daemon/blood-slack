@@ -217,6 +217,11 @@ pub struct App {
     dirty: bool = true
     /// Messages of the open conversation added, changed or removed since the rows were made.
     touched: Vec<str> = []
+    /// Times rows no longer matched their messages though no change was noted, and were made
+    /// again. Stays 0 unless a change skips `App.touch`.
+    healed: u64 = 0
+    /// Where the next check of rows off screen starts.
+    audit_at: u64 = 0
     /// Row heights depend on the width they were made for.
     laid_w: f32 = 0.0
     /// Lay every row out again; the old ones only say what was on screen.
@@ -1279,6 +1284,39 @@ fn first_row_of(rows: Vec<Row>, k: u64) -> u64 {
     lo
 }
 
+/// True unless a row on screen, or one of the next few off screen, no longer shows its message as
+/// it is: another message, other content, or other grouping with the message above.
+fn App.rows_hold(mut a: App) -> bool {
+    if a.relay || a.feed.of != a.active || a.feed.rows.len() == 0 { return true }
+    let i = a.find(a.active) ?? return true
+    if a.feed.ids.len() != a.chans[i].messages.len() { return false }
+    let at = a.feed.list.shown()
+    if !a.rows_hold_in(i, at.first, at.end) { return false }
+    let total = a.feed.rows.len()
+    let from = if a.audit_at >= total { 0 } else { a.audit_at }
+    a.audit_at = from + 32
+    a.rows_hold_in(i, from, from + 32)
+}
+
+fn App.rows_hold_in(a: App, i: u64, lo: u64, hi: u64) -> bool {
+    let rows = a.feed.rows
+    let ms = a.chans[i].messages
+    for r in lo..std.num.min(hi, rows.len()) {
+        if !(rows[r].kind is .Message) { continue }
+        let k = rows[r].ix
+        if k >= ms.len() || ms[k].id != a.feed.ids[k] || ms[k].revision(rows[r].compact) != rows[r].key || r == 0 { return false }
+        let above = rows[r - 1]
+        let ok = match above.kind {
+            .Message => k > 0 && above.ix == k - 1 && ms[k - 1].date == ms[k].date && rows[r].compact == same_day_close(ms[k - 1], ms[k])
+            .Date(d) => d == ms[k].date && (k == 0 || ms[k - 1].date != ms[k].date) && !rows[r].compact
+            .New => !rows[r].compact
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
 /// Notes that a message of the open conversation was added, changed or removed, so only its rows
 /// are made again. Many at once are cheaper to make all over.
 fn App.touch(mut a: App, id: str) {
@@ -1313,6 +1351,11 @@ fn App.patch_rows(mut a: App, width: f32) -> bool {
     if after > 0 { after -= 1 }
     let end_old = n_old - after
     let end = n - after
+    // Messages above and below the span must be the ones the rows show. A message added or
+    // removed there without being noted shifts them, so every row is made again instead.
+    let ms = a.chans[i].messages
+    if from > 0 && (ms[0].id != a.feed.ids[0] || ms[from - 1].id != a.feed.ids[from - 1]) { return false }
+    if after > 0 && (ms[end].id != a.feed.ids[end_old] || ms[n - 1].id != a.feed.ids[n_old - 1]) { return false }
     // The "New" line moves only when it was below the first change.
     let new_shown = a.new_since == 0.0
     let new_at = a.feed.new_at
@@ -1493,8 +1536,13 @@ pub fn App.sync(mut a: App) {
     if v != a.feed.view { a.feed.view = v; a.dirty = true }
     let tv = a.thread_h()
     if tv != a.thread.view { a.thread.view = tv; a.dirty = true }
+    // Rows on screen are checked against their messages every time, so a change no one noted
+    // is put right at once.
+    if !a.dirty && a.touched.len() == 0 && a.fonts.ready() && !a.rows_hold() { a.dirty = true; a.healed += 1 }
     if (!a.dirty && a.touched.len() == 0) || !a.fonts.ready() { return }
-    if a.dirty || !a.patch_rows(w) {
+    let full = a.dirty || !a.patch_rows(w)
+    if !full && !a.rows_hold() { full = true; a.healed += 1 }
+    if full {
         let rows = a.make_rows(false, w, a.feed.rows.clone())
         a.feed.put(rows)
         a.note_rows()
