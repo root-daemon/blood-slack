@@ -1,0 +1,521 @@
+/// Conversion between Slack `mrkdwn` / Block Kit and the text the UI stores.
+///
+/// UI text keeps Slack's `*bold*`, `_italic_`, `~strike~` and `` `code` `` marks, but every
+/// `<...>` control sequence becomes a `[label](target)` link. People and channels are links to
+/// `slack-user:U1` and `slack-channel:C1`, so the UI can open them.
+namespace slack
+
+/// A name picked from autocomplete and the exact Slack entity it means (`@U1`, `#C1`, `!here`).
+@derive(Eq, Show)
+pub struct Mention { label: str, entity: str }
+
+/// Where a `[label](target)` sits in its text.
+@derive(Copy, Eq, Show)
+pub struct LinkAt { start: u64, end: u64, label_from: u64, label_to: u64, target_from: u64, target_to: u64 }
+
+pub fn to_ui(text: view str, d: Dir) -> str {
+    map_outside_code(text, { p => emoji_shortcodes(expand_entities(p, d)) }, { c => unescape(expand_code_links(c)) })
+}
+
+/// Text typed by the user -> Slack `mrkdwn`. `mentions` wins over name guessing.
+pub fn to_slack(text: view str, mentions: Vec<Mention>, d: Dir) -> str {
+    map_outside_code(
+        text,
+        { p => links_to_slack(p, mentions, d).replace("**", "*").replace("~~", "~") },
+        { c => escape(c) },
+    )
+}
+
+/// UI text -> what the composer shows when editing, plus the exact people it mentions.
+pub fn to_editable(text: view str) -> (str, Vec<Mention>) {
+    let mentions: Vec<Mention> = []
+    let out = ""
+    let from: u64 = 0
+    while find_link(text, from) is .Some(l) {
+        out.push(text[from..l.start])
+        let label = text[l.label_from..l.label_to]
+        let target = text[l.target_from..l.target_to]
+        let sigil = if target.starts_with("slack-user:") { "@" }
+            else if target.starts_with("slack-channel:") { "#" }
+            else if target.starts_with("slack-group:") { "!" }
+            else { "" }
+        if sigil != "" {
+            let id = target[target.find(":") ?? 0..target.len()]
+            mentions.push(Mention { label: label.clone(), entity: "$sigil${id[1..id.len()]}" })
+            out.push(label)
+        } else if label == target {
+            out.push(target)
+        } else {
+            out.push(text[l.start..l.end])
+        }
+        from = l.end
+    }
+    out.push(text[from..text.len()])
+    (out, mentions)
+}
+
+/// Replaces `[label](target)` with just the label, for copying, previews and notifications.
+pub fn plain_text(s: view str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while find_link(s, from) is .Some(l) {
+        out.push(s[from..l.start])
+        out.push(s[l.label_from..l.label_to])
+        from = l.end
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// First `[label](target)` with an allowed target at or after `from`.
+pub fn find_link(s: view str, from: u64) -> Option<LinkAt> {
+    let b: [u8] = s
+    let n = b.len()
+    let at = from
+    while at + 1 < n {
+        let mid = b.find_byte(at, n, ']')
+        if mid + 1 >= n { return .None }
+        at = mid + 1
+        if b[mid + 1] != '(' { continue }
+        at = mid + 2
+        let open = mid
+        while open > from && b[open - 1] != '[' && b[open - 1] != '\n' { open -= 1 }
+        if open == from || b[open - 1] != '[' || open == mid { continue }
+        if link_end(b, mid + 2) is .Some(end) {
+            let target = s[mid + 2..end]
+            if is_openable_url(target) || target.starts_with("slack-") {
+                return .Some(LinkAt { start: open - 1, end: end + 1, label_from: open, label_to: mid, target_from: mid + 2, target_to: end })
+            }
+        }
+    }
+    .None
+}
+
+/// Position of the `)` closing a link target; URLs may contain balanced parentheses.
+fn link_end(b: [u8], from: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for i in from..b.len() {
+        let c = b[i]
+        if c == '(' { depth += 1 }
+        else if c == ')' {
+            if depth == 0 { return .Some(i) }
+            depth -= 1
+        } else if std.text.is_ascii_space(c) { return .None }
+    }
+    .None
+}
+
+/// Only web and mail links may be opened from message content.
+pub fn is_openable_url(url: view str) -> bool {
+    (url.len() > 8 && url.starts_with("https://"))
+        || (url.len() > 7 && (url.starts_with("http://") || url.starts_with("mailto:")))
+}
+
+// -- Emoji ------------------------------------------------------------------------------------
+
+/// Emoji character for a Slack name (skin tones included), or `:name:` for custom emoji.
+pub fn emoji_for(name: view str) -> str {
+    let cut = name.find("::skin-tone-") ?? name.len()
+    let base = name[0..cut]
+    let tone: u32 = if cut + 13 == name.len() { (name.byte(cut + 12)).to_u32() } else { 0 }
+    if lookup_emoji(base) is .Some(e) {
+        if e.tones && tone >= 50 && tone <= 54 {
+            let out = strip_variation(e.ch)
+            out.push_scalar(0x1F3FB + tone - 50)
+            return out
+        }
+        return e.ch
+    }
+    ":$base:"
+}
+
+fn strip_variation(s: view str) -> str {
+    if s.ends_with("\u{fe0f}") { s[0..s.len() - 3].clone() } else { s.to_owned() }
+}
+
+pub struct EmojiRow { name: str, ch: str, category: u8, order: u64, tones: bool }
+
+/// Reads the table line starting at `at`; also returns where the next one starts.
+pub fn emoji_line(at: u64) -> (EmojiRow, u64) {
+    let b: [u8] = EMOJI
+    let n = b.len()
+    let t1 = b.find_byte(at, n, '\t')
+    let t2 = b.find_byte(t1 + 1, n, '\t')
+    let t3 = b.find_byte(t2 + 1, n, '\t')
+    let end = b.find_byte(t3 + 1, n, '\n')
+    let row = EmojiRow {
+        name: EMOJI[at..t1].clone()
+        ch: EMOJI[t1 + 1..t2].clone()
+        category: b[t2 + 1] - '0'
+        order: std.text.parse_u64(EMOJI[t3 + 1..end - 2]) ?? 0
+        // Joined sequences cannot take a tone by appending it.
+        tones: b[end - 1] == '1' && !EMOJI[t1 + 1..t2].contains("\u{200d}")
+    }
+    (row, end + 1)
+}
+
+pub fn lookup_emoji(asked: view str) -> Option<EmojiRow> {
+    let name = if asked == "simple_smile" { "slightly_smiling_face" } else if asked == "thumbsup_all" { "+1" } else { asked.to_owned() }
+    let b: [u8] = EMOJI
+    let want: [u8] = name
+    let lo: u64 = 0
+    let hi = b.len()
+    while lo < hi {
+        let at = (lo + hi) / 2
+        while at > lo && b[at - 1] != '\n' { at -= 1 }
+        let tab = b.find_byte(at, hi, '\t')
+        match std.bytes.cmp(b[at..tab], want) {
+            .Less => lo = b.find_byte(tab, hi, '\n') + 1
+            .Greater => hi = at
+            .Equal => return .Some(emoji_line(at).0)
+        }
+    }
+    .None
+}
+
+fn emoji_shortcodes(s: view str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let first = b.find_byte(0, n, ':')
+    if first == n { return s.to_owned() }
+    let out = std.text.with_capacity(n)
+    let from: u64 = 0
+    let at = first
+    while at < n {
+        let len = shortcode_len(b, at + 1)
+        if len == 0 { at = b.find_byte(at + 1, n, ':'); continue }
+        let end = at + len + 2
+        // `:wave::skin-tone-3:`
+        let toned = s.matches_at(end, ":skin-tone-") && end + 12 < n && b[end + 12] == ':'
+        let full = if toned { s[at + 1..end + 12] } else { s[at + 1..end - 1] }
+        let shown = emoji_for(full)
+        if shown.byte(0) == ':' { at = b.find_byte(at + 1, n, ':'); continue }
+        out.push(s[from..at])
+        out.push(shown)
+        from = if toned { end + 13 } else { end }
+        at = b.find_byte(from, n, ':')
+    }
+    out.push(s[from..n])
+    out
+}
+
+/// Length of the `name` in `name:...` at `at`, or 0 if it cannot be an emoji (as in 10:30:15).
+pub fn shortcode_len(b: [u8], at: u64) -> u64 {
+    let i = at
+    let digits = true
+    while i < b.len() {
+        let c = b[i]
+        if c == ':' { return if digits { 0 } else { i - at } }
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c == '+' || c == '\'') { return 0 }
+        if c < '0' || c > '9' { digits = false }
+        i += 1
+    }
+    0
+}
+
+/// Emoji to draw for a Slack reaction name, or "" for custom workspace emoji.
+pub fn reaction_emoji(kind: view str) -> str {
+    let e = emoji_for(kind)
+    if e.byte(0) == ':' { "" } else { e }
+}
+
+// -- mrkdwn -----------------------------------------------------------------------------------
+
+/// Applies `plain` outside code and `code` inside `` ` `` / ```` ``` ```` spans, keeping delimiters.
+fn map_outside_code(text: view str, plain: |view str| -> str from {}, code: |view str| -> str from {}) -> str {
+    let b: [u8] = text
+    let n = b.len()
+    let first = b.find_byte(0, n, '`')
+    if first == n { return plain(text) }
+    let out = std.text.with_capacity(n)
+    let from: u64 = 0
+    let tick = first
+    while tick < n {
+        let fence: u64 = if text.matches_at(tick, "```") { 3 } else { 1 }
+        let mark = text[tick..tick + fence]
+        let body = tick + fence
+        let end = text.find_sub_in(body, n, mark) ?? n
+        let closed = end < n && end > body && (fence == 3 || b.find_byte(body, end, '\n') == end)
+        out.push(plain(text[from..tick]))
+        out.push(mark)
+        if closed {
+            out.push(code(text[body..end]))
+            out.push(mark)
+            from = end + fence
+        } else {
+            from = body
+        }
+        tick = b.find_byte(from, n, '`')
+    }
+    out.push(plain(text[from..n]))
+    out
+}
+
+pub fn unescape(s: view str) -> str {
+    if !s.contains("&") { return s.to_owned() }
+    s.to_owned().replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+fn escape(s: view str) -> str { s.to_owned().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// Splits `s` on `<...>` control sequences. `entity` gets the target and the label ("" if none).
+fn map_entities(s: view str, text: |view str| -> str from {}, entity: |view str, view str| -> str from {}) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let first = b.find_byte(0, n, '<')
+    if first == n { return text(s) }
+    let out = std.text.with_capacity(n)
+    let from: u64 = 0
+    let at = first
+    while at < n {
+        let end = b.find_byte(at, n, '>')
+        if end == n { break }
+        out.push(text(s[from..at]))
+        let bar = b.find_byte(at + 1, end, '|')
+        out.push(entity(s[at + 1..bar], s[std.num.min(bar + 1, end)..end]))
+        from = end + 1
+        at = b.find_byte(from, n, '<')
+    }
+    out.push(text(s[from..n]))
+    out
+}
+
+/// `[`/`]` or a newline would end the UI link label early.
+fn link(label: view str, target: view str) -> str {
+    "[${label.to_owned().replace("[", "(").replace("]", ")").replace("\n", " ")}]($target)"
+}
+
+fn sigiled(sigil: view str, name: view str) -> str {
+    let n = unescape(name)
+    if n.starts_with(sigil) { n } else { "$sigil$n" }
+}
+
+fn first_of(a: view str, b: view str, c: view str) -> str {
+    if a.len() > 0 { a.to_owned() } else if b.len() > 0 { b.to_owned() } else { c.to_owned() }
+}
+
+pub fn expand_entities(s: view str, d: Dir) -> str {
+    map_entities(s, { t => unescape(t) }, { (target: view str, label: view str) -> str => expand_one(target, label, d) })
+}
+
+fn expand_one(target: view str, label: view str, d: Dir) -> str {
+    let n = target.len()
+    if target.starts_with("@") {
+        let id = target[1..n]
+        return link(sigiled("@", first_of(d.user_name(id), label, "someone")), "slack-user:$id")
+    }
+    if target.starts_with("#") {
+        let id = target[1..n]
+        return link(sigiled("#", first_of(label, d.channel_name(id), "private-channel")), "slack-channel:$id")
+    }
+    if target.starts_with("!") {
+        let cmd = target[1..n]
+        if cmd == "here" || cmd == "channel" || cmd == "everyone" { return link("@$cmd", "slack-group:$cmd") }
+        if cmd.starts_with("subteam^") {
+            return link(sigiled("@", first_of(label, d.group_name(cmd[8..cmd.len()]), "group")), "slack-group:$cmd")
+        }
+        return unescape(first_of(label, cmd, ""))
+    }
+    let url = unescape(target).replace(" ", "%20")
+    let shown = unescape(first_of(label, target, ""))
+    if shown.starts_with("mailto:") { shown = shown[7..shown.len()].clone() }
+    let whole = "$url)"
+    if link_end(whole, 0) == .Some(url.len()) { link(shown, url) }
+    else { link(shown, url.replace("(", "%28").replace(")", "%29")) }
+}
+
+/// Slack auto-links URLs inside code too; show just the visible text there.
+fn expand_code_links(s: view str) -> str {
+    map_entities(s, { t => t.to_owned() }, { (target: view str, label: view str) -> str => first_of(label, target, "") })
+}
+
+fn links_to_slack(s: view str, mentions: Vec<Mention>, d: Dir) -> str {
+    let out = ""
+    let from: u64 = 0
+    while find_link(s, from) is .Some(l) {
+        out.push(mentions_to_slack(s[from..l.start], mentions, d))
+        let url = s[l.target_from..l.target_to]
+        if is_openable_url(url) {
+            out.push("<${escape(url)}|${escape(s[l.label_from..l.label_to])}>")
+        } else {
+            // A typed `[x](slack-...)` is never a real mention.
+            out.push(escape(s[l.start..l.end]))
+        }
+        from = l.end
+    }
+    out.push(mentions_to_slack(s[from..s.len()], mentions, d))
+    out
+}
+
+fn alnum_at(s: view str, at: u64) -> bool { at < s.len() && std.text.is_alphanumeric(s.decode_char(at).c) }
+
+fn alnum_before(s: view str, at: u64) -> bool {
+    at > 0 && std.text.is_alphanumeric(s.decode_char(s.char_start_before(at)).c)
+}
+
+fn mentions_to_slack(s: view str, mentions: Vec<Mention>, d: Dir) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let at = i
+        i += 1
+        if b[at] != '@' && b[at] != '#' { continue }
+        if alnum_before(s, at) { continue }
+        let entity = ""
+        let len: u64 = 0
+        for m in mentions {
+            if m.label.len() > len && s.matches_at(at, m.label) && !alnum_at(s, at + m.label.len()) {
+                len = m.label.len()
+                entity = m.entity.clone()
+            }
+        }
+        if len == 0 {
+            let is_user = b[at] == '@'
+            let found = if is_user { d.match_user(s[at + 1..n]) } else { d.match_channel(s[at + 1..n]) }
+            if move found is .Some(f) {
+                entity = if is_user { "@${f.0}" } else { "#${f.0}" }
+                len = f.1 + 1
+            }
+        }
+        if len > 0 {
+            out.push(escape(s[from..at]))
+            out.push("<$entity>")
+            i = at + len
+            from = i
+        }
+    }
+    out.push(escape(s[from..n]))
+    out
+}
+
+// -- Block Kit --------------------------------------------------------------------------------
+
+/// Block Kit -> UI text. Also reports whether it has controls only Slack can run.
+pub fn blocks_to_ui(blocks: std.json.Value, d: Dir) -> (str, bool) {
+    let parts: Vec<str> = []
+    let interactive = false
+    for i in 0..blocks.len() {
+        let .Some(b) = blocks.at_view(i) else { break }
+        let kind = jstr(b, "type")
+        if kind == "header" {
+            let t = jstr2(b, "text", "text")
+            if t != "" { parts.push("*${emoji_shortcodes(unescape(t.trim()))}*") }
+        } else if kind == "section" {
+            if b.get_view("text") is .Some(t) { push_some(mut parts, text_object(t, d)) }
+            if b.get_view("fields") is .Some(fs) {
+                for k in 0..fs.len() { if fs.at_view(k) is .Some(f) { push_some(mut parts, text_object(f, d)) } }
+            }
+            if b.get_view("accessory") is .Some(a) { push_some(mut parts, block_button(a, mut interactive)) }
+        } else if kind == "context" || kind == "actions" {
+            let row: Vec<str> = []
+            if b.get_view("elements") is .Some(els) {
+                for k in 0..els.len() {
+                    if els.at_view(k) is .Some(e) {
+                        push_some(mut row, if kind == "context" { text_object(e, d) } else { block_button(e, mut interactive) })
+                    }
+                }
+            }
+            if row.len() > 0 { parts.push(std.text.join(row, if kind == "context" { "  " } else { "   " })) }
+        } else if kind == "input" {
+            interactive = true
+        } else if kind == "divider" {
+            parts.push("---")
+        } else if kind == "markdown" {
+            let lines: Vec<str> = []
+            for l in jstr(b, "text").replace("**", "*").lines() {
+                let hashes = l.skip_bytes(0, { c => c == '#' })
+                if hashes > 0 && l.matches_at(hashes, " ") { lines.push("*${l[hashes..l.len()].trim()}*") } else { lines.push(l.clone()) }
+            }
+            if lines.len() > 0 { parts.push(emoji_shortcodes(std.text.join(lines, "\n"))) }
+        } else if kind == "rich_text" {
+            if b.get_view("elements") is .Some(els) { push_some(mut parts, rich_text(els, d)) }
+        } else if kind == "video" {
+            let t = jstr2(b, "title", "text")
+            let url = first_of(jstr(b, "title_url"), jstr(b, "video_url"), "")
+            if t != "" { parts.push(if is_openable_url(url) { link(t, url) } else { t }) }
+        }
+    }
+    (std.text.join(parts, "\n"), interactive)
+}
+
+fn push_some(mut to: Vec<str>, move s: str) { if s.len() > 0 { to.push(s) } }
+
+fn text_object(v: std.json.Value, d: Dir) -> str {
+    let t = jstr(v, "text")
+    if t.trim_view().len() == 0 { return "" }
+    if jstr(v, "type") == "plain_text" { emoji_shortcodes(unescape(t)) } else { to_ui(t, d) }
+}
+
+/// Link buttons become links; anything else needs Slack.
+fn block_button(v: std.json.Value, mut interactive: bool) -> str {
+    let url = jstr(v, "url")
+    if is_openable_url(url) { return link(unescape(first_of(jstr2(v, "text", "text"), url, "")), url) }
+    let kind = jstr(v, "type")
+    if kind != "" && kind != "image" { interactive = true }
+    ""
+}
+
+fn inline_of(v: std.json.Value, d: Dir) -> str {
+    let out = ""
+    if v.get_view("elements") is .Some(els) {
+        for i in 0..els.len() { if els.at_view(i) is .Some(e) { out.push(rich_inline(e, d)) } }
+    }
+    out
+}
+
+fn rich_text(els: std.json.Value, d: Dir) -> str {
+    let lines: Vec<str> = []
+    for i in 0..els.len() {
+        let .Some(el) = els.at_view(i) else { break }
+        let kind = jstr(el, "type")
+        if kind == "rich_text_list" {
+            let indent = std.text.repeat("    ", std.num.min(jnum(el, "indent"), 8).to_u64())
+            let n = jnum(el, "offset") + 1
+            let ordered = jstr(el, "style") == "ordered"
+            if el.get_view("elements") is .Some(items) {
+                for k in 0..items.len() {
+                    if items.at_view(k) is .Some(item) {
+                        lines.push(if ordered { "$indent$n. ${inline_of(item, d)}" } else { "$indent• ${inline_of(item, d)}" })
+                    }
+                    n += 1
+                }
+            }
+        } else if kind == "rich_text_preformatted" {
+            lines.push("```\n${inline_of(el, d)}\n```")
+        } else if kind == "rich_text_quote" {
+            for l in inline_of(el, d).lines() { lines.push("> $l") }
+        } else {
+            lines.push(inline_of(el, d).trim_matches("\n"))
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+fn rich_inline(e: std.json.Value, d: Dir) -> str {
+    let kind = jstr(e, "type")
+    let text = if kind == "text" { jstr(e, "text") }
+        else if kind == "link" { link(first_of(jstr(e, "text"), jstr(e, "url"), ""), jstr(e, "url")) }
+        else if kind == "emoji" { emoji_for(jstr(e, "name")) }
+        else if kind == "user" { expand_entities("<@${jstr(e, "user_id")}>", d) }
+        else if kind == "channel" { expand_entities("<#${jstr(e, "channel_id")}>", d) }
+        else if kind == "usergroup" { expand_entities("<!subteam^${jstr(e, "usergroup_id")}>", d) }
+        else if kind == "broadcast" { expand_entities("<!${jstr(e, "range")}>", d) }
+        else { jstr(e, "fallback") }
+    let .Some(style) = e.get_view("style") else { return text }
+    let core = text.trim()
+    if core.len() == 0 { return text }
+    let lead = text.len() - text.trim_start_view().len()
+    let trail = text.trim_end_view().len()
+    let marks = ""
+    if jbool(style, "code") { marks.push("`") }
+    if jbool(style, "strike") { marks.push("~") }
+    if jbool(style, "italic") { marks.push("_") }
+    if jbool(style, "bold") { marks.push("*") }
+    let open = ""
+    let k = marks.len()
+    while k > 0 { k -= 1; open.push(marks[k..k + 1]) }
+    "${text[0..lead]}$open$core$marks${text[trail..text.len()]}"
+}

@@ -1,0 +1,226 @@
+/// Parses UI text (see `text.blood`) into styled blocks ready to lay out.
+namespace slack
+
+pub const BOLD: u8 = 1
+pub const ITALIC: u8 = 2
+pub const STRIKE: u8 = 4
+pub const CODE: u8 = 8
+
+@derive(Eq, Show)
+pub struct Span {
+    text: str
+    style: u8 = 0
+    link: str = ""
+    /// Name of a custom workspace emoji to draw instead of `text`.
+    emoji: str = ""
+}
+
+@derive(Eq, Show)
+pub enum Block {
+    /// Consecutive lines, joined with `\n`.
+    Text(Vec<Span>)
+    Quote(Vec<Span>)
+    Code(str)
+    Divider
+}
+
+/// `custom` holds the `:names:` that are workspace emoji.
+pub fn parse_rich(text: view str, custom: Map<str, str>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let n = text.len()
+    let from: u64 = 0
+    while text.find_sub_in(from, n, "```") is .Some(start) {
+        let body = start + 3
+        let end = text.find_sub_in(body, n, "```") ?? n
+        if end == n || end == body { break }
+        let stop = text.rskip_bytes(start, { c => c == '\n' })
+        if stop > from { parse_lines(text[from..stop], custom, mut out) }
+        out.push(.Code(trim_newlines(text[body..end])))
+        from = text.skip_bytes(end + 3, { c => c == '\n' })
+    }
+    if from < n { parse_lines(text[from..n], custom, mut out) }
+    out
+}
+
+fn trim_newlines(s: view str) -> str {
+    let end = s.rskip_bytes(s.len(), { c => c == '\n' })
+    let start = s.skip_bytes(0, { c => c == '\n' })
+    if start < end { s[start..end].clone() } else { "" }
+}
+
+fn parse_lines(text: view str, custom: Map<str, str>, mut out: Vec<Block>) {
+    // Consecutive lines of the same kind become one block.
+    let b: [u8] = text
+    let spans: Vec<Span> = []
+    let open = false
+    let quoted = false
+    let at: u64 = 0
+    loop {
+        let end = b.find_byte(at, b.len(), '\n')
+        if text[at..end] == "---" {
+            flush(mut out, mut spans, open, quoted)
+            open = false
+            out.push(.Divider)
+        } else {
+            let quote = at < end && b[at] == '>'
+            let from = at
+            if quote {
+                while from < end && b[from] == '>' { from += 1 }
+                if from < end && b[from] == ' ' { from += 1 }
+            }
+            if open && quote == quoted {
+                push_span(mut spans, "\n", 0)
+            } else {
+                flush(mut out, mut spans, open, quoted)
+                open = true
+                quoted = quote
+            }
+            inline_spans(text[from..end], 0, custom, mut spans)
+        }
+        if end == b.len() { break }
+        at = end + 1
+    }
+    flush(mut out, mut spans, open, quoted)
+}
+
+fn flush(mut out: Vec<Block>, mut spans: Vec<Span>, open: bool, quoted: bool) {
+    if !open { return }
+    let done = std.mem.take(mut spans)
+    out.push(if quoted { .Quote(done) } else { .Text(done) })
+}
+
+fn push_span(mut out: Vec<Span>, text: view str, style: u8) {
+    if text.len() == 0 { return }
+    let n = out.len()
+    if n > 0 && out[n - 1].style == style && out[n - 1].link == "" && out[n - 1].emoji == "" {
+        out[n - 1].text.push(text)
+    } else {
+        out.push(Span { text: text.to_owned(), style })
+    }
+}
+
+/// One line. Marks only count when they hug a word, so `snake_case` and `2*3*4` stay as typed.
+fn inline_spans(line: view str, style: u8, custom: Map<str, str>, mut out: Vec<Span>) {
+    let b: [u8] = line
+    let n = b.len()
+    let plain: u64 = 0
+    let i: u64 = 0
+    let next = find_link(line, 0)
+    while i < n {
+        if next is .Some(l) {
+            if l.start == i {
+                push_span(mut out, line[plain..i], style)
+                out.push(Span { text: line[l.label_from..l.label_to].clone(), style, link: line[l.target_from..l.target_to].clone() })
+                i = l.end
+                plain = i
+                next = find_link(line, i)
+                continue
+            }
+        }
+        let c = b[i]
+        if c == '`' {
+            let end = b.find_byte(i + 1, n, '`')
+            if end < n && end > i + 1 {
+                push_span(mut out, line[plain..i], style)
+                out.push(Span { text: line[i + 1..end].clone(), style: style | CODE })
+                i = end + 1
+                plain = i
+                // The code may have swallowed the link found earlier.
+                next = find_link(line, i)
+                continue
+            }
+        } else if c == '*' || c == '_' || c == '~' {
+            if closing_mark(line, i, c) is .Some(end) {
+                push_span(mut out, line[plain..i], style)
+                let mark = if c == '*' { BOLD } else if c == '_' { ITALIC } else { STRIKE }
+                inline_spans(line[i + 1..end], style | mark, custom, mut out)
+                i = end + 1
+                plain = i
+                next = find_link(line, i)
+                continue
+            }
+        } else if c == ':' && custom.len() > 0 {
+            let len = shortcode_len(b, i + 1)
+            if len > 0 && custom.contains_str(line[i + 1..i + 1 + len]) {
+                push_span(mut out, line[plain..i], style)
+                let end = i + len + 2
+                out.push(Span { text: line[i..end].clone(), style, emoji: line[i + 1..end - 1].clone() })
+                i = end
+                plain = i
+                continue
+            }
+        } else if c == 'h' && line.matches_at(i, "http") && !alnum_before(line, i) {
+            let end = i
+            while end < n && !std.text.is_ascii_space(b[end]) && b[end] != '<' && b[end] != '>' && b[end] != '"' && b[end] != '`' { end += 1 }
+            while end > i && is_trailing(b[end - 1]) { end -= 1 }
+            let url = line[i..end]
+            if is_openable_url(url) {
+                push_span(mut out, line[plain..i], style)
+                out.push(Span { text: url.clone(), style, link: url.clone() })
+                i = end
+                plain = i
+                continue
+            }
+        }
+        i += 1
+    }
+    push_span(mut out, line[plain..n], style)
+}
+
+fn is_trailing(c: u8) -> bool {
+    c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == ')' || c == '\'' || c == '*' || c == '_' || c == '~'
+}
+
+fn closing_mark(line: view str, open: u64, mark: u8) -> Option<u64> {
+    let b: [u8] = line
+    let n = b.len()
+    let body = open + 1
+    if body >= n || std.text.is_ascii_space(b[body]) || b[body] == mark || alnum_before(line, open) { return .None }
+    let at = b.find_byte(body, n, mark)
+    if at == n { return .None }
+    let l = find_link(line, body)
+    while at < n {
+        // A mark inside a link target or code does not close anything.
+        let in_link = if l is .Some(x) { x.start < at && at < x.end } else { false }
+        if at > body && !in_link && !std.text.is_ascii_space(b[at - 1]) && !alnum_at(line, at + 1) {
+            let ticks: u64 = 0
+            for c in b[body..at] { if c == '`' { ticks += 1 } }
+            if ticks % 2 == 0 { return .Some(at) }
+        }
+        at = b.find_byte(at + 1, n, mark)
+    }
+    .None
+}
+
+/// Readable text without any marks, for previews and notifications.
+pub fn preview(text: view str) -> str {
+    let none: Map<str, str> = Map.new()
+    let out = ""
+    for b in parse_rich(text, none) {
+        if out.len() > 0 { out.push("\n") }
+        match b {
+            .Text(s) | .Quote(s) => { for x in s { out.push(x.text) } }
+            .Code(c) => out.push(c)
+            .Divider => {}
+        }
+    }
+    out
+}
+
+/// True for messages made only of a few emoji, which Slack draws large.
+pub fn is_jumbo(blocks: Vec<Block>) -> bool {
+    if blocks.len() != 1 { return false }
+    let count: u64 = 0
+    if blocks[0] is .Text(spans) {
+        for s in spans {
+            if s.emoji != "" { count += 1; continue }
+            if s.link != "" || s.style != 0 { return false }
+            for c in s.text.chars() {
+                let x: u32 = c
+                if x == 0x20 || x == 0xFE0F || x == 0x200D || (x >= 0x1F3FB && x <= 0x1F3FF) { continue }
+                if (x >= 0x203C && x <= 0x3299) || (x >= 0x1F000 && x <= 0x1FAFF) { count += 1 } else { return false }
+            }
+        }
+    }
+    count >= 1 && count <= 23
+}
