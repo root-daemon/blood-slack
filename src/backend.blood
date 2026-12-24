@@ -9,6 +9,9 @@ const BACKFILL_BURST: u64 = 20
 const BACKFILL_SPACING_MS: i64 = 1300
 const BACKFILL_GROUP: u64 = 4
 const SOCKET_IDLE_MS: u64 = 20_000
+/// Slack's largest page for both directory listings: users.list takes under 1000, users.conversations
+/// at most 999. Fewer pages matter most for users.list, which Slack allows only ~20 times a minute.
+const DIRECTORY_PAGE: str = "999"
 
 /// Everything the network threads use.
 pub bundle Net = { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Bell }
@@ -100,8 +103,8 @@ fn Hub.initial_sync(h: Hub, mut lane: Lane) -> Vec<str> needs { Net, std.tasks.T
         }
     }
     // Everything Slack needs to be asked at the start, all at once.
-    let people: Vec<(str, str)> = [("limit", "200")]
-    let rooms: Vec<(str, str)> = [("types", "public_channel,private_channel,mpim,im"), ("exclude_archived", "true"), ("limit", "200")]
+    let people: Vec<(str, str)> = [("limit", DIRECTORY_PAGE)]
+    let rooms: Vec<(str, str)> = [("types", "public_channel,private_channel,mpim,im"), ("exclude_archived", "true"), ("limit", DIRECTORY_PAGE)]
     let got = h.get_all(mut lane, [
         Ask { method: "auth.test" }
         Ask { method: "users.list", params: people.clone() }
@@ -123,8 +126,17 @@ fn Hub.initial_sync(h: Hub, mut lane: Lane) -> Vec<str> needs { Net, std.tasks.T
     }
     let first_users = h.answer(mut got, 1)?
     let first_convs = h.answer(mut got, 2)?
-    let users = h.more_pages("users.list", people, [first_users])?
     let convs = h.more_pages("users.conversations", rooms, [first_convs])?
+    // A big workspace has many more pages of people: show the sidebar now with the people known so
+    // far, and replace it with the full sync below.
+    if has_next_page(first_users) {
+        let early = h.dir.with { mut d =>
+            add_users(mut d, first_users)
+            Update.Synced { me: me.clone(), users: d.users.clone(), channels: d.sidebar(convs), complete: false }
+        }
+        h.emit(early)
+    }
+    let users = h.more_pages("users.list", people, [first_users])?
     let groups = h.answer(mut got, 3) ?? std.json.Value.Null
     let info = h.answer(mut got, 4) ?? std.json.Value.Null
     if info.get_view("team") is .Some(t) {
@@ -137,11 +149,7 @@ fn Hub.initial_sync(h: Hub, mut lane: Lane) -> Vec<str> needs { Net, std.tasks.T
     try { h.emit_later(.CustomEmoji(emoji_map(h.answer(mut got, 5)?))) } catch { _ => {} }
     try { h.emit_later(quiet_hours(h.answer(mut got, 6)?)) } catch { _ => {} }
     let (synced, order) = h.dir.with { mut d =>
-        for page in users {
-            if page.get_view("members") is .Some(list) {
-                for i in 0..list.len() { if list.at_view(i) is .Some(u) { let _ = d.add_user(u) } }
-            }
-        }
+        for page in users { add_users(mut d, page) }
         if groups.get_view("usergroups") is .Some(list) {
             for i in 0..list.len() {
                 let .Some(g) = list.at_view(i) else { break }
@@ -164,23 +172,37 @@ fn Hub.initial_sync(h: Hub, mut lane: Lane) -> Vec<str> needs { Net, std.tasks.T
             }
         }
         recent.sort_by { a, b => b.0.cmp(a.0) }
-        let channels: Vec<Conversation> = []
+        let channels = d.sidebar(convs)
         let shown: Set<str> = Set.new()
-        for page in convs {
-            let .Some(list) = page.get_view("channels") else { continue }
-            for i in 0..list.len() {
-                let .Some(c) = list.at_view(i) else { break }
-                if d.conversation(c) is .Some(x) {
-                    let _ = shown.insert(x.id.clone())
-                    channels.push(x.clone())
-                }
-            }
-        }
+        for x in channels { let _ = shown.insert(x.id.clone()) }
         let order = [r.1.clone() for r in recent if shown.contains(r.1)]
-        (Update.Synced { me: me.clone(), users: d.users.clone(), channels }, order)
+        (Update.Synced { me: me.clone(), users: d.users.clone(), channels, complete: true }, order)
     }
     h.emit(synced)
     order
+}
+
+/// Whether a listing page says more follow.
+fn has_next_page(page: std.json.Value) -> bool { jstr2(page, "response_metadata", "next_cursor") != "" }
+
+/// The people on one users.list page.
+fn add_users(mut d: Dir, page: std.json.Value) {
+    if page.get_view("members") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(u) { let _ = d.add_user(u) } }
+    }
+}
+
+/// The conversations on users.conversations pages that the sidebar shows, in Slack's order.
+fn Dir.sidebar(d: Dir, convs: Vec<std.json.Value>) -> Vec<Conversation> {
+    let channels: Vec<Conversation> = []
+    for page in convs {
+        let .Some(list) = page.get_view("channels") else { continue }
+        for i in 0..list.len() {
+            let .Some(c) = list.at_view(i) else { break }
+            if d.conversation(c) is .Some(x) { channels.push(x.clone()) }
+        }
+    }
+    channels
 }
 
 fn Hub.load_emoji(h: Hub) needs { Net } { h.emit(.CustomEmoji(emoji_map(h.get("emoji.list", []) ?? return))) }

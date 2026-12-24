@@ -60,7 +60,8 @@ pub enum Cmd {
 
 pub enum Update {
     Work(Workspace)
-    Synced { me: str, users: Map<str, User>, channels: Vec<Conversation> }
+    /// `complete` is false for an early sidebar sent while more pages of people are still loading.
+    Synced { me: str, users: Map<str, User>, channels: Vec<Conversation>, complete: bool }
     Online
     Offline
     Error(str)

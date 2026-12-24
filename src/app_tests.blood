@@ -297,3 +297,64 @@ test "long lists stop at their ends and old settings still load" {
     assert token_in("app: xapp-1-A123-456-abcdef\nxoxp-111-222-333-abc", "xoxp-") == "xoxp-111-222-333-abc"
     assert token_in("xoxb-111-222-333-abc", "xoxp-") == ""
 }
+
+fn people_page(from: u64, to: u64, next: str) -> std.json.Value {
+    let out = "{\"ok\":true,\"members\":["
+    for i in from..to { if i > from { out.push(",") }; out.push("{\"id\":\"U$i\",\"name\":\"user.$i\",\"profile\":{\"display_name\":\"User $i\"}}") }
+    out.push("],\"response_metadata\":{\"next_cursor\":\"$next\"}}")
+    std.json.Value.parse(out) ?? std.json.Value.Null
+}
+
+fn rooms_page(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+fn shown(a: App) -> str {
+    let out = ""
+    for c in a.chans { out.push("${c.id}=${c.name};") }
+    out
+}
+
+test "directory pages merge to the same people and sidebar as one page" {
+    assert std.text.parse_u64(DIRECTORY_PAGE)? <= 999
+    let one = Dir { me: "U1" }
+    add_users(mut one, people_page(0, 6, ""))
+    let paged = Dir { me: "U1" }
+    for p in [people_page(0, 2, "2"), people_page(2, 4, "4"), people_page(4, 6, "")] { add_users(mut paged, p) }
+    assert has_next_page(people_page(0, 2, "2")) && !has_next_page(people_page(4, 6, ""))
+    assert paged.users.len() == 6 && one.users.len() == 6
+    for id in one.users.keys_view() { assert std.json.encode(paged.users.get_cloned_str(id)) == std.json.encode(one.users.get_cloned_str(id)) }
+    let convs: Vec<std.json.Value> = [
+        rooms_page(r#"{"ok":true,"channels":[{"id":"C1","name":"general","is_channel":true},{"id":"D5","is_im":true,"user":"U5"}],"response_metadata":{"next_cursor":"x"}}"#)
+        rooms_page(r#"{"ok":true,"channels":[{"id":"C2","name":"random","is_channel":true},{"id":"D9","is_im":true,"user":"U9","is_user_deleted":true}],"response_metadata":{"next_cursor":""}}"#)
+    ]
+    let side = paged.sidebar(convs)
+    assert side.len() == 3 && side[0].id == "C1" && side[1].id == "D5" && side[1].name == "User 5" && side[2].id == "C2"
+}
+
+test "an early sidebar is replaced by the full sync and only the full one is saved" {
+    let early_dir = Dir { me: "U1" }
+    add_users(mut early_dir, people_page(0, 2, "2"))
+    let full_dir = Dir { me: "U1" }
+    for p in [people_page(0, 2, "2"), people_page(2, 6, "")] { add_users(mut full_dir, p) }
+    let convs: Vec<std.json.Value> = [rooms_page(r#"{"ok":true,"channels":[{"id":"C7","name":"general","is_channel":true},{"id":"D4","is_im":true,"user":"U4"}]}"#)]
+
+    let staged = sample()
+    staged.prefs.last_channel = "C7"
+    staged.active = ""
+    staged.fx.clear()
+    staged.apply(.Synced { me: "U1", users: early_dir.users.clone(), channels: early_dir.sidebar(convs), complete: false })
+    assert staged.find("D4") is .Some(_) && staged.active == "C7"
+    for f in staged.fx { assert !(f is .SaveSnapshot) }
+    staged.apply(.Synced { me: "U1", users: full_dir.users.clone(), channels: full_dir.sidebar(convs), complete: true })
+
+    let direct = sample()
+    direct.prefs.last_channel = "C7"
+    direct.active = ""
+    direct.fx.clear()
+    direct.apply(.Synced { me: "U1", users: full_dir.users.clone(), channels: full_dir.sidebar(convs), complete: true })
+
+    assert shown(staged) == shown(direct) && shown(staged).contains("D4=User 4;")
+    assert staged.users.len() == direct.users.len() && staged.active == direct.active
+    let saved = false
+    for f in staged.fx { if f is .SaveSnapshot { saved = true } }
+    assert saved
+}
