@@ -1,6 +1,7 @@
 """Fake Slack Web API for timing start-up round trips. Loopback only.
 usage: python3 -I bench/fake_slack.py PORT USERS CHANNELS RTT_MS LOG
 RATE=N: answer users.list with 429 + Retry-After after N calls in a minute (Slack Tier 2 is ~20).
+REJECT_BIG=1: answer users.list/users.conversations with ok:false invalid_limit when limit > 200.
 DROP=K: close the connection without an answer on the K-th users.list call (once)."""
 import json, sys, time, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -12,6 +13,7 @@ import os
 EXTERNAL = int(os.environ.get("EXTERNAL", "0"))
 RATE = int(os.environ.get("RATE", "0"))
 DROP = int(os.environ.get("DROP", "0"))
+REJECT_BIG = os.environ.get("REJECT_BIG", "0") == "1"
 calls = {"users.list": 0}
 window = []
 lock = threading.Lock()
@@ -63,7 +65,10 @@ class H(BaseHTTPRequestHandler):
                 with lock: log.write(f"{t:.3f}\t{time.time()-T0:.3f}\t{m}-429\t{wait}\n"); log.flush()
                 self.send_response(429); self.send_header("retry-after", str(wait)); self.send_header("content-length", "0"); self.end_headers()
                 return
-        if m == "auth.test": body = {"ok": True, "user_id": "U0", "team_id": "T1", "team": "Bench", "url": "https://bench.slack.com/"}
+        if REJECT_BIG and m in ("users.list", "users.conversations") and int(q.get("limit", ["100"])[0]) > 200:
+            body = {"ok": False, "error": "invalid_limit"}
+            m = m + "-rejected"
+        elif m == "auth.test": body = {"ok": True, "user_id": "U0", "team_id": "T1", "team": "Bench", "url": "https://bench.slack.com/"}
         elif m == "users.list": body = page(USERS_L, q, "members", 999)
         elif m == "users.conversations": body = page(CONVS_L, q, "channels", 999)
         elif m == "conversations.history":

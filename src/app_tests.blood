@@ -341,9 +341,15 @@ test "an early sidebar is replaced by the full sync and only the full one is sav
     staged.prefs.last_channel = "C7"
     staged.active = ""
     staged.fx.clear()
-    staged.apply(.Synced { me: "U1", users: early_dir.users.clone(), channels: early_dir.sidebar(convs), complete: false })
+    staged.out.clear()
+    staged.users.with_value_mut(staged.users.index_of_str_opt("U2") ?? 0) { mut u => u.online = true }
+    let presence_before = staged.last_presence
+    staged.apply(.Synced { me: "U1", users: early_dir.users.clone(), channels: early_dir.early_sidebar(convs, Map.new()), complete: false })
     assert staged.find("D4") is .Some(_) && staged.active == "C7"
+    // Neither the saved workspace nor presence is touched by the early sidebar.
     for f in staged.fx { assert !(f is .SaveSnapshot) }
+    for c in staged.out { assert !(c is .PollPresence { .. }) }
+    assert staged.last_presence == presence_before
     staged.apply(.Synced { me: "U1", users: full_dir.users.clone(), channels: full_dir.sidebar(convs), complete: true })
 
     let direct = sample()
@@ -357,4 +363,34 @@ test "an early sidebar is replaced by the full sync and only the full one is sav
     let saved = false
     for f in staged.fx { if f is .SaveSnapshot { saved = true } }
     assert saved
+}
+
+test "the early sidebar names DMs from the last run and selects what the full sync would" {
+    let d = Dir { me: "U1" }
+    add_users(mut d, people_page(0, 3, "3"))
+    let convs: Vec<std.json.Value> = [rooms_page(r#"{"ok":true,"channels":[{"id":"C7","name":"general","is_channel":true},{"id":"D2","is_im":true,"user":"U2"},{"id":"D4","is_im":true,"user":"U4"},{"id":"D5","is_im":true,"user":"U5","name":"Sam"},{"id":"D6","is_im":true,"user":"U6"}]}"#)]
+    let saved: Map<str, str> = Map.new()
+    saved.insert("D4", "Old Friend")
+    let side = d.early_sidebar(convs, saved)
+    let names = ""
+    for c in side { names.push("${c.id}=${c.name};") }
+    assert names == "C7=general;D2=User 2;D4=Old Friend;D5=Sam;D6=U6;"
+    // Every conversation is already in, so a missing last channel falls back the same way as today.
+    let staged = sample()
+    staged.prefs.last_channel = "C404"
+    staged.active = ""
+    staged.apply(.Synced { me: "U1", users: d.users.clone(), channels: side, complete: false })
+    let early_pick = staged.active.clone()
+    assert early_pick != ""
+    staged.apply(.Synced { me: "U1", users: d.users.clone(), channels: d.sidebar(convs), complete: true })
+    let direct = sample()
+    direct.prefs.last_channel = "C404"
+    direct.active = ""
+    direct.apply(.Synced { me: "U1", users: d.users.clone(), channels: d.sidebar(convs), complete: true })
+    assert staged.active == direct.active && early_pick == direct.active
+}
+
+test "a turned down big page is asked again at the old size" {
+    let small = small_pages([("types", "im"), ("limit", DIRECTORY_PAGE), ("exclude_archived", "true")])
+    assert small.len() == 3 && small[0].1 == "im" && small[1].0 == "limit" && small[1].1 == "200" && small[2].1 == "true"
 }

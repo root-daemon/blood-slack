@@ -12,6 +12,8 @@ const SOCKET_IDLE_MS: u64 = 20_000
 /// Slack's largest page for both directory listings: users.list takes under 1000, users.conversations
 /// at most 999. Fewer pages matter most for users.list, which Slack allows only ~20 times a minute.
 const DIRECTORY_PAGE: str = "999"
+/// The page size used before, for a Slack that turns the big one down.
+const SMALL_PAGE: str = "200"
 
 /// Everything the network threads use.
 pub bundle Net = { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Bell }
@@ -92,8 +94,13 @@ fn Hub.catch_up(h: Hub, mut lane: Lane) -> bool needs { Net, std.tasks.Tasks } {
 fn Hub.initial_sync(h: Hub, mut lane: Lane) -> Vec<str> needs { Net, std.tasks.Tasks } fails { ApiError } {
     // People first from the last run, so messages opened during the sync show real names.
     let activity: Map<str, f64> = Map.new()
+    // Names of DMs from the last run, for people not loaded yet when the sidebar first shows.
+    let dm_names: Map<str, str> = Map.new()
     if load_snapshot(h.folder) is .Some(saved) {
-        for c in saved.channels { activity.insert(c.id.clone(), c.last_activity) }
+        for c in saved.channels {
+            activity.insert(c.id.clone(), c.last_activity)
+            if c.kind is .Dm { dm_names.insert(c.id.clone(), c.name.clone()) }
+        }
         h.dir.with { mut d =>
             if d.users.len() == 0 {
                 d.me = saved.me.clone()
@@ -124,15 +131,15 @@ fn Hub.initial_sync(h: Hub, mut lane: Lane) -> Vec<str> needs { Net, std.tasks.T
         d.me = me.clone()
         d.team_id = space.id.clone()
     }
-    let first_users = h.answer(mut got, 1)?
-    let first_convs = h.answer(mut got, 2)?
+    let (first_users, people) = h.first_page(mut got, 1, people)?
+    let (first_convs, rooms) = h.first_page(mut got, 2, rooms)?
     let convs = h.more_pages("users.conversations", rooms, [first_convs])?
     // A big workspace has many more pages of people: show the sidebar now with the people known so
     // far, and replace it with the full sync below.
     if has_next_page(first_users) {
         let early = h.dir.with { mut d =>
             add_users(mut d, first_users)
-            Update.Synced { me: me.clone(), users: d.users.clone(), channels: d.sidebar(convs), complete: false }
+            Update.Synced { me: me.clone(), users: d.users.clone(), channels: d.early_sidebar(convs, dm_names), complete: false }
         }
         h.emit(early)
     }
@@ -203,6 +210,42 @@ fn Dir.sidebar(d: Dir, convs: Vec<std.json.Value>) -> Vec<Conversation> {
         }
     }
     channels
+}
+
+/// The sidebar before every person is in: a DM with someone not loaded yet takes its name from the
+/// last run, else from the conversation itself.
+fn Dir.early_sidebar(d: Dir, convs: Vec<std.json.Value>, dm_names: Map<str, str>) -> Vec<Conversation> {
+    let channels: Vec<Conversation> = []
+    for page in convs {
+        let .Some(list) = page.get_view("channels") else { continue }
+        for i in 0..list.len() {
+            let .Some(c) = list.at_view(i) else { break }
+            let .Some(x) = d.conversation(c) else { continue }
+            let shown = x.clone()
+            if shown.kind is .Dm && shown.members.len() > 0 && d.user_name(shown.members[0]) == "" {
+                shown.name = first_of(dm_names.get_cloned_str(shown.id) ?? "", jstr(c, "name"), shown.members[0])
+            }
+            channels.push(shown)
+        }
+    }
+    channels
+}
+
+/// `params` asking for the old, smaller pages.
+fn small_pages(params: Vec<(str, str)>) -> Vec<(str, str)> {
+    [if p.0 == "limit" { ("limit", SMALL_PAGE) } else { p.clone() } for p in params]
+}
+
+/// The first page of a directory listing, and the params for the rest of it. If Slack turns the big
+/// page down, it is asked again for the old page size, which the rest of the listing then keeps.
+fn Hub.first_page(h: Hub, mut got: Answers, i: u64, params: Vec<(str, str)>) -> (std.json.Value, Vec<(str, str)>) needs { http.Client, std.sys.Clock } fails { ApiError } {
+    try { (h.answer(mut got, i)?, params.clone()) } catch {
+        e => {
+            if !(e is .Slack { .. }) { fail e }
+            let small = small_pages(params)
+            (h.get(got.asks[i].method, small)?, small)
+        }
+    }
 }
 
 fn Hub.load_emoji(h: Hub) needs { Net } { h.emit(.CustomEmoji(emoji_map(h.get("emoji.list", []) ?? return))) }
