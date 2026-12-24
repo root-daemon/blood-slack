@@ -1,0 +1,248 @@
+/// A small text editor: one or many lines, selection, undo and IME marking.
+namespace slack
+
+struct Past { text: str, caret: u64 }
+
+pub struct TextBox {
+    text: str = ""
+    caret: u64 = 0
+    /// The other end of the selection; equal to `caret` when nothing is selected.
+    anchor: u64 = 0
+    /// Text an input method is still composing, shown at the caret.
+    marked: str = ""
+    multiline: bool = false
+    undo: Vec<Past> = []
+    redo: Vec<Past> = []
+    typing: bool = false
+    /// Bumped on every change, so the view knows when to redraw.
+    rev: u64 = 0
+}
+
+pub fn TextBox.set(mut t: TextBox, text: str) {
+    t.text = text.clone()
+    t.caret = t.text.len()
+    t.anchor = t.caret
+    t.undo.clear()
+    t.redo.clear()
+    t.marked = ""
+    t.typing = false
+    t.rev += 1
+}
+
+pub fn TextBox.selection(t: TextBox) -> (u64, u64) {
+    if t.caret < t.anchor { (t.caret, t.anchor) } else { (t.anchor, t.caret) }
+}
+
+fn TextBox.remember(mut t: TextBox) {
+    t.undo.push(Past { text: t.text.clone(), caret: t.caret })
+    if t.undo.len() > 100 { t.undo.drop_front(50) }
+    t.redo.clear()
+}
+
+pub fn TextBox.replace(mut t: TextBox, from: u64, to: u64, with: str) {
+    let clean = if t.multiline { with.replace("\r\n", "\n") } else { with.replace("\n", " ") }
+    t.text = "${t.text[0..from]}$clean${t.text[to..t.text.len()]}"
+    t.caret = from + clean.len()
+    t.anchor = t.caret
+    t.rev += 1
+}
+
+pub fn TextBox.insert(mut t: TextBox, s: str) {
+    let (a, b) = t.selection()
+    // A run of typing undoes as one step, ending at a space.
+    if !t.typing || a != b || s == " " || s.len() > 4 { t.remember() }
+    t.typing = true
+    t.marked = ""
+    t.replace(a, b, s)
+}
+
+fn TextBox.erase(mut t: TextBox, from: u64, to: u64) {
+    if from == to { return }
+    t.remember()
+    t.typing = false
+    t.replace(from, to, "")
+}
+
+fn word_left(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    let i = at
+    while i > 0 && !is_word(b[i - 1]) { i -= 1 }
+    while i > 0 && is_word(b[i - 1]) { i -= 1 }
+    i
+}
+
+fn word_right(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    let i = at
+    while i < b.len() && !is_word(b[i]) { i += 1 }
+    while i < b.len() && is_word(b[i]) { i += 1 }
+    i
+}
+
+fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c >= 128 }
+
+fn line_start(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    let i = at
+    while i > 0 && b[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+fn line_end(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    b.find_byte(at, b.len(), '\n')
+}
+
+@derive(Copy, Eq)
+pub enum Step { Char, Word, Line, All }
+
+pub fn TextBox.go(mut t: TextBox, back: bool, step: Step, select: bool) {
+    let (a, b) = t.selection()
+    let to = if a != b && !select && step == .Char { if back { a } else { b } }
+        else if back {
+            if t.caret == 0 { 0 } else {
+                match step {
+                    .Char => t.text.prev_grapheme(t.caret)
+                    .Word => word_left(t.text, t.caret)
+                    .Line => line_start(t.text, t.caret)
+                    .All => 0
+                }
+            }
+        } else if t.caret >= t.text.len() { t.text.len() } else {
+            match step {
+                .Char => t.text.next_grapheme(t.caret)
+                .Word => word_right(t.text, t.caret)
+                .Line => line_end(t.text, t.caret)
+                .All => t.text.len()
+            }
+        }
+    t.move_to(to, select)
+}
+
+pub fn TextBox.move_to(mut t: TextBox, to: u64, select: bool) {
+    t.caret = t.text.floor_char_boundary(std.num.min(to, t.text.len()))
+    if !select { t.anchor = t.caret }
+    t.typing = false
+    t.rev += 1
+}
+
+pub fn TextBox.delete(mut t: TextBox, back: bool, step: Step) {
+    let (a, b) = t.selection()
+    if a != b { t.erase(a, b); return }
+    let from = t.caret
+    t.go(back, step, false)
+    // Deleting to the line start when already there joins the lines.
+    if t.caret == from { t.go(back, .Char, false) }
+    let to = t.caret
+    t.caret = from
+    t.erase(std.num.min(from, to), std.num.max(from, to))
+}
+
+pub fn TextBox.undo_one(mut t: TextBox, redo: bool) {
+    let now = Past { text: t.text.clone(), caret: t.caret }
+    let was = if redo { t.redo.try_pop() } else { t.undo.try_pop() }
+    if move was is .Some(p) {
+        if redo { t.undo.push(now) } else { t.redo.push(now) }
+        t.text = p.text.clone()
+        t.caret = std.num.min(p.caret, t.text.len())
+        t.anchor = t.caret
+        t.typing = false
+        t.rev += 1
+    }
+}
+
+pub fn TextBox.selected(t: TextBox) -> str {
+    let (a, b) = t.selection()
+    t.text[a..b].clone()
+}
+
+/// Puts `mark` around the selection, or takes it away when it is already there.
+pub fn TextBox.toggle_mark(mut t: TextBox, mark: str) {
+    let (a, b) = t.selection()
+    let n = mark.len()
+    t.remember()
+    if a >= n && t.text.matches_at(a - n, mark) && t.text.matches_at(b, mark) {
+        let inner = t.text[a..b].clone()
+        t.replace(a - n, b + n, inner)
+        t.anchor = a - n
+        t.caret = b - n
+    } else {
+        let inner = "$mark${t.text[a..b]}$mark"
+        t.replace(a, b, inner)
+        t.anchor = a + n
+        t.caret = b + n
+    }
+    t.rev += 1
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextLine { from: u64, to: u64 }
+
+/// Where each visual line starts and ends. A hard line break is not part of its line.
+pub fn box_lines(f: Fonts, text: str, slot: u8, width: f32) -> Vec<TextLine> {
+    let out: Vec<TextLine> = []
+    let b: [u8] = text
+    let n = b.len()
+    let start: u64 = 0
+    let last_break: u64 = 0
+    let w: f32 = 0.0
+    let i: u64 = 0
+    while i < n {
+        if b[i] == '\n' {
+            out.push(TextLine { from: start, to: i })
+            i += 1
+            start = i
+            last_break = i
+            w = 0.0
+            continue
+        }
+        let d = text.decode_char(i)
+        let cw = f.char_w(slot, d.c)
+        if w + cw > width && d.c != 32 && i > start {
+            let cut = if last_break > start { last_break } else { i }
+            out.push(TextLine { from: start, to: cut })
+            start = cut
+            last_break = cut
+            w = f.width(slot, text[cut..i])
+        }
+        w += cw
+        i += d.len
+        if d.c == 32 { last_break = i }
+    }
+    out.push(TextLine { from: start, to: n })
+    out
+}
+
+/// The line holding `at`.
+pub fn line_of(lines: Vec<TextLine>, at: u64) -> u64 {
+    let i = lines.len()
+    while i > 1 { i -= 1; if at >= lines[i].from { return i } }
+    0
+}
+
+/// Offset of the character edge nearest to `x` in a line.
+pub fn offset_at(f: Fonts, text: str, slot: u8, l: TextLine, x: f32) -> u64 {
+    let w: f32 = 0.0
+    let i = l.from
+    while i < l.to {
+        let d = text.decode_char(i)
+        let cw = f.char_w(slot, d.c)
+        if w + cw / 2.0 > x { return i }
+        w += cw
+        i += d.len
+    }
+    l.to
+}
+
+/// Up or Down across visual lines. False at the first or last line.
+pub fn TextBox.go_line(mut t: TextBox, f: Fonts, width: f32, up: bool, select: bool) -> bool {
+    let lines = box_lines(f, t.text, TEXT, width)
+    let at = line_of(lines, t.caret)
+    if up && at == 0 { return false }
+    if !up && at + 1 >= lines.len() { return false }
+    let x = f.width(TEXT, t.text[lines[at].from..t.caret])
+    let to = lines[if up { at - 1 } else { at + 1 }]
+    let offset = offset_at(f, t.text, TEXT, to, x)
+    t.move_to(offset, select)
+    true
+}

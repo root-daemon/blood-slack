@@ -1,0 +1,132 @@
+/// Selecting message text with the mouse. A spot packs part, line and byte offset into one number,
+/// so spots compare in reading order.
+namespace slack
+
+pub struct Selection {
+    ts: str = ""
+    thread: bool = false
+    from: u64 = 0
+    to: u64 = 0
+    /// The mouse button is still down.
+    dragging: bool = false
+}
+
+pub fn spot(part: u64, line: u64, at: u64) -> u64 { part * 1_099_511_627_776 + line * 16_777_216 + at }
+
+pub fn Selection.range(s: Selection) -> (u64, u64) { if s.from < s.to { (s.from, s.to) } else { (s.to, s.from) } }
+
+pub fn Selection.on(s: Selection, ts: str, thread: bool) -> bool { s.from != s.to && s.ts == ts && s.thread == thread }
+
+/// Line height, left edge and top edge of a part's text; a height of 0 means it has none.
+@derive(Copy)
+struct Shape { h: f32, left: f32, pad: f32 }
+
+fn Part.shape(p: Part) -> Shape {
+    let left: f32 = if p.bar is .Some(_) { 14.0 } else { 0.0 }
+    match p.kind {
+        .Text { quote, jumbo, .. } => Shape { h: if jumbo { JUMBO_H } else { LINE_H }, left: left + if quote { 14.0 } else { 0.0 }, pad: 0.0 }
+        .Code { .. } => Shape { h: CODE_H, left: left + 8.0, pad: 8.0 }
+        .AttTitle { .. } => Shape { h: 20.0, left, pad: 0.0 }
+        _ => Shape { h: 0.0, left, pad: 0.0 }
+    }
+}
+
+fn Part.lines(p: Part) -> Vec<Line> {
+    match p.kind {
+        .Text { lines, .. } => lines.clone()
+        .Code { lines } => lines.clone()
+        .AttTitle { lines } => lines.clone()
+        _ => []
+    }
+}
+
+pub fn Line.len(l: Line) -> u64 {
+    let n: u64 = 0
+    for r in l.runs { n += r.text.len() }
+    n
+}
+
+/// How far into the line byte `at` is drawn.
+pub fn Line.x_of(l: Line, f: Fonts, at: u64) -> f32 {
+    let left = at
+    for r in l.runs {
+        if left <= r.text.len() {
+            if left == r.text.len() { return r.x + r.w }
+            return r.x + if r.emoji != "" { 0.0 } else { f.width(r.slot, r.text[0..r.text.floor_char_boundary(left)]) }
+        }
+        left -= r.text.len()
+    }
+    l.w
+}
+
+fn Line.at_x(l: Line, f: Fonts, x: f32) -> u64 {
+    let base: u64 = 0
+    for r in l.runs {
+        if x < r.x + r.w {
+            if r.emoji != "" { return if x < r.x + r.w / 2.0 { base } else { base + r.text.len() } }
+            return base + offset_at(f, r.text, r.slot, TextLine { from: 0, to: r.text.len() }, x - r.x)
+        }
+        base += r.text.len()
+    }
+    base
+}
+
+/// The spot under a point in a message's body.
+pub fn spot_at(f: Fonts, parts: Vec<Part>, x: f32, y: f32) -> u64 {
+    let top: f32 = 0.0
+    let last: u64 = 0
+    for k in 0..parts.len() {
+        if k > 0 { top += parts[k].gap }
+        let sh = parts[k].shape()
+        if sh.h > 0.0 {
+            let lines = parts[k].lines()
+            // Above this text and below the text before it: the end of what came before.
+            if y < top && last > 0 { return last }
+            let inside = (y - top - sh.pad) / sh.h
+            let i = std.num.min((if inside > 0.0 { inside } else { 0.0 }).to_u64(), lines.len() - 1)
+            if y < top + parts[k].h { return spot(k, i, lines[i].at_x(f, x - sh.left)) }
+            last = spot(k, lines.len() - 1, lines[lines.len() - 1].len())
+        }
+        top += parts[k].h
+    }
+    last
+}
+
+/// The word around a spot.
+pub fn word_at(parts: Vec<Part>, s: u64) -> (u64, u64) {
+    let part = s / 1_099_511_627_776
+    let i = s / 16_777_216 % 65536
+    if part >= parts.len() { return (s, s) }
+    let lines = parts[part].lines()
+    if i >= lines.len() { return (s, s) }
+    let text = ""
+    for r in lines[i].runs { text.push(r.text) }
+    let b: [u8] = text
+    let from = std.num.min(s % 16_777_216, b.len())
+    let to = from
+    while from > 0 && is_word(b[from - 1]) { from -= 1 }
+    while to < b.len() && is_word(b[to]) { to += 1 }
+    (spot(part, i, from), spot(part, i, to))
+}
+
+/// What a selection covers, with the author's own line breaks.
+pub fn selected_text(parts: Vec<Part>, from: u64, to: u64) -> str {
+    let out = ""
+    for k in 0..parts.len() {
+        if parts[k].shape().h > 0.0 {
+            let lines = parts[k].lines()
+            for i in 0..lines.len() {
+                let n = lines[i].len()
+                let start = spot(k, i, 0)
+                if to < start || from > start + n { continue }
+                let a = if from > start { from - start } else { 0 }
+                let z = if to < start + n { to - start } else { n }
+                let text = ""
+                for r in lines[i].runs { text.push(r.text) }
+                if a < z { out.push(text[a..z]) }
+                if lines[i].hard && to > start + n { out.push("\n") }
+            }
+        }
+    }
+    out.trim_end()
+}

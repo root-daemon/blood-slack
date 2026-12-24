@@ -1,0 +1,65 @@
+/// Matching for autocomplete, the switcher and pickers.
+namespace slack
+
+pub struct Token { from: u64, trigger: u8, query: str }
+
+/// The `@`, `#`, `:` or `/` word being typed at `cursor`.
+pub fn token_at(text: str, cursor: u64) -> Option<Token> {
+    let b: [u8] = text
+    let line = line_start(text, cursor)
+    let i = cursor
+    while i > line && !(b[i - 1] == '@' || b[i - 1] == '#' || b[i - 1] == ':' || b[i - 1] == '/') { i -= 1 }
+    if i == line { return .None }
+    let start = i - 1
+    let trigger = b[start]
+    let query = text[i..cursor].clone()
+    if start > 0 && !std.text.is_ascii_space(b[start - 1]) && b[start - 1] != '(' { return .None }
+    let q: [u8] = query
+    let spaces: u64 = 0
+    let plain = true
+    for c in q {
+        if c == ' ' { spaces += 1 }
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c == '+' || c == '\'') { plain = false }
+    }
+    let ok = if trigger == '@' { spaces <= 1 && !query.starts_with(" ") }
+        else if trigger == '#' { spaces == 0 }
+        else if trigger == ':' { query.len() >= 2 && plain }
+        else { start == 0 && spaces == 0 }
+    // Inside an unclosed code span nothing is a mention.
+    let ticks: u64 = 0
+    for c in b[line..start] { if c == '`' { ticks += 1 } }
+    if ok && ticks % 2 == 0 { .Some(Token { from: start, trigger, query }) } else { .None }
+}
+
+fn is_gap(c: u8) -> bool { c == ' ' || c == '-' || c == '_' || c == '.' || c == ',' }
+
+fn word_starts(name: str, q: view str) -> bool {
+    let b: [u8] = name
+    for i in 0..b.len() {
+        if (i == 0 || is_gap(b[i - 1])) && name.matches_at(i, q) { return true }
+    }
+    false
+}
+
+/// Lower is better; `None` when `name` does not match. `query` must be lowercase.
+pub fn score(query: str, shown: str) -> Option<u32> {
+    if query == "" { return .Some(0) }
+    let name = shown.lower()
+    if name == query { return .Some(0) }
+    if name.starts_with(query) { return .Some(1) }
+    if word_starts(name, query) { return .Some(2) }
+    if name.contains(query) { return .Some(3) }
+    // All typed words must start some word: "ja do" finds "Jane Doe".
+    if !query.contains(" ") { return .None }
+    for w in query.split_whitespace() { if !word_starts(name, w) { return .None } }
+    .Some(4)
+}
+
+pub fn best_score(query: str, u: User) -> Option<u32> {
+    let best: Option<u32> = .None
+    for pass in 0..3u64 {
+        let s = score(query, if pass == 0 { u.name } else if pass == 1 { u.real_name } else { u.handle })
+        if s is .Some(x) { if best is .Some(y) { if x < y { best = s } } else { best = s } }
+    }
+    best
+}

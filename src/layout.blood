@@ -1,0 +1,419 @@
+/// Breaks styled text into lines and message rows into parts with exact heights, so the list
+/// knows where everything is before anything is drawn.
+namespace slack
+
+/// Font slots with measured character widths.
+pub const TEXT: u8 = 0
+pub const BOLD_TEXT: u8 = 1
+pub const MONO: u8 = 2
+pub const SMALL: u8 = 3
+pub const TITLE: u8 = 4
+const SLOTS: u64 = 5
+
+pub const FACE_ITALIC: u8 = 17
+pub const FACE_BOLD_ITALIC: u8 = 18
+
+pub const LINE_H: f32 = 22.0
+const CODE_H: f32 = 19.0
+const JUMBO_H: f32 = 40.0
+
+pub fn slot_font(slot: u8) -> ui.Font {
+    if slot == BOLD_TEXT { ui.Font.sized(15.0, ui.FACE_BOLD) }
+    else if slot == MONO { ui.Font.sized(13.0, ui.FACE_MONO) }
+    else if slot == SMALL { ui.Font.sized(13.0, ui.FACE_REGULAR) }
+    else if slot == TITLE { ui.Font.sized(22.0, ui.FACE_BOLD) }
+    else { ui.Font.sized(15.0, ui.FACE_REGULAR) }
+}
+
+/// Character widths, measured once per font. Characters outside ASCII are measured when they
+/// first appear: they go to `missing`, and the text is laid out again once they are known.
+pub struct Fonts {
+    ascii: Vec<f32> = []
+    wide: Map<u32, f32> = Map.new()
+    missing: Vec<u32> = []
+}
+
+pub fn Fonts.ascii_len() -> u64 { SLOTS * 128 }
+
+pub fn Fonts.ready(f: Fonts) -> bool { f.ascii.len() > 0 }
+
+pub fn Fonts.measure_ascii(mut f: Fonts, sh: ui.Window) needs { ui.WindowHost } {
+    f.ascii.clear()
+    for slot in 0..SLOTS {
+        let font = slot_font(slot.to_u8())
+        for c in 0..128u64 {
+            if c < 32 || c == 127 { f.ascii.push(0.0); continue }
+            // Pairs give the real advance; a lone space can measure as nothing.
+            let ch = std.text.from_scalar(c.to_u32())
+            let pair = sh.measure_text("n${ch}n", font.size_pt, font.face, "")
+            let base = sh.measure_text("nn", font.size_pt, font.face, "")
+            f.ascii.push(pair - base)
+        }
+    }
+}
+
+/// Measures characters seen since the last call. True when text needs laying out again.
+pub fn Fonts.measure_missing(mut f: Fonts, sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if f.missing.len() == 0 { return false }
+    let todo = std.mem.take(mut f.missing)
+    let changed = false
+    for c in todo {
+        if f.wide.contains(c) { continue }
+        f.wide.insert(c, sh.measure_text(std.text.from_scalar(c), 15.0, ui.FACE_REGULAR, ""))
+        changed = true
+    }
+    changed
+}
+
+fn size_of(slot: u8) -> f32 { if slot == MONO || slot == SMALL { 13.0 } else if slot == TITLE { 22.0 } else { 15.0 } }
+
+fn Fonts.char_w(f: Fonts, slot: u8, c: u32) -> f32 {
+    if c < 128 { return if f.ready() { f.ascii[slot.to_u64() * 128 + c.to_u64()] } else { size_of(slot) * 0.5 } }
+    if c == 0xFE0F || c == 0x200D || (c >= 0x1F3FB && c <= 0x1F3FF) { return 0.0 }
+    let scale = size_of(slot) / 15.0
+    match f.wide.get_cloned(c) {
+        .Some(w) => w * scale
+        .None => size_of(slot)
+    }
+}
+
+/// Notes characters that still need measuring.
+pub fn Fonts.learn(mut f: Fonts, s: str) {
+    if s.is_ascii() { return }
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c >= 128 && !f.wide.contains(c) && !f.missing.contains(c) { f.missing.push(c) }
+    }
+}
+
+pub fn Fonts.width(f: Fonts, slot: u8, s: view str) -> f32 {
+    let w: f32 = 0.0
+    let b: [u8] = s
+    let i: u64 = 0
+    let n = b.len()
+    while i < n {
+        if b[i] < 128 {
+            w += if f.ready() { f.ascii[slot.to_u64() * 128 + b[i].to_u64()] } else { size_of(slot) * 0.5 }
+            i += 1
+        } else {
+            let d = s.decode_char(i)
+            w += f.char_w(slot, d.c)
+            i += d.len
+        }
+    }
+    w
+}
+
+/// `s`, or as much of it as fits in `width` followed by an ellipsis.
+pub fn Fonts.fit(f: Fonts, slot: u8, s: view str, width: f32) -> str {
+    if f.width(slot, s) <= width { return s.to_owned() }
+    let room = width - f.char_w(slot, 0x2026)
+    let w: f32 = 0.0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = s.decode_char(i)
+        let cw = f.char_w(slot, d.c)
+        if w + cw > room { break }
+        w += cw
+        i += d.len
+    }
+    "${s[0..i]}…"
+}
+
+pub struct Run {
+    text: str
+    x: f32
+    w: f32
+    slot: u8
+    style: u8 = 0
+    link: str = ""
+    /// An emoji character or `:custom:` name drawn as a picture instead of `text`.
+    emoji: str = ""
+}
+
+pub struct Line {
+    runs: Vec<Run> = []
+    w: f32 = 0.0
+    /// Ends where the author ended it, not where it ran out of room.
+    hard: bool = false
+}
+
+fn span_slot(style: u8) -> u8 { if style & CODE != 0 { MONO } else if style & BOLD != 0 { BOLD_TEXT } else { TEXT } }
+
+fn Line.add(mut l: Line, s: view str, w: f32, slot: u8, span: Span) {
+    let n = l.runs.len()
+    if n > 0 && l.runs[n - 1].style == span.style && l.runs[n - 1].link == span.link && span.emoji == "" && l.runs[n - 1].emoji == "" && l.runs[n - 1].slot == slot {
+        l.runs[n - 1].text.push(s)
+        l.runs[n - 1].w += w
+    } else {
+        l.runs.push(Run { text: s.to_owned(), x: l.w, w, slot, style: span.style, link: span.link.clone(), emoji: span.emoji.clone() })
+    }
+    l.w += w
+}
+
+/// Characters from the older symbol blocks that are drawn in colour, with or without a mark.
+fn is_symbol(c: u32) -> bool { (c >= 0x2600 && c <= 0x27BF) || (c >= 0x2B00 && c <= 0x2BFF) || (c >= 0x231A && c <= 0x23FF) }
+
+/// Whether a character is an emoji rather than text.
+fn is_picture(c: u32, s: view str) -> bool { c >= 0x1F000 || (is_symbol(c) && c != 0x2713 && c != 0x2717) || s.contains("\u{fe0f}") }
+
+/// Wraps spans at `width`. Words stay whole unless one is wider than the line.
+pub fn wrap(f: Fonts, spans: Vec<Span>, width: f32) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let line = Line {}
+    for span in spans {
+        if span.emoji != "" {
+            if line.w + 21.0 > width && line.runs.len() > 0 { out.push(std.mem.replace(mut line, Line {})) }
+            line.add(span.text, 21.0, TEXT, Span { emoji: ":${span.emoji}:", ..span.clone() })
+            continue
+        }
+        let slot = span_slot(span.style)
+        let b: [u8] = span.text
+        let n = b.len()
+        let at: u64 = 0
+        while at < n {
+            if b[at] == '\n' {
+                line.hard = true
+                out.push(std.mem.replace(mut line, Line {}))
+                at += 1
+                continue
+            }
+            // One word and the spaces after it. Characters that wrap anywhere stand alone.
+            let end = at
+            let word: f32 = 0.0
+            while end < n && b[end] != ' ' && b[end] != '\n' {
+                let d = span.text.decode_char(end)
+                let loose = (d.c >= 0x2E80 && !(d.c >= 0x1F3FB && d.c <= 0x1F3FF)) || is_symbol(d.c)
+                if loose && end > at { break }
+                word += f.char_w(slot, d.c)
+                end += d.len
+                if loose {
+                    // Keep joined emoji and variation marks together.
+                    while end < n && b[end] >= 128 {
+                        let m = span.text.decode_char(end)
+                        if m.c == 0x200D { end += m.len; if end < n { end += span.text.decode_char(end).len }; continue }
+                        if m.c == 0xFE0F || (m.c >= 0x1F3FB && m.c <= 0x1F3FF) { end += m.len; continue }
+                        break
+                    }
+                    break
+                }
+            }
+            let stop = end
+            while stop < n && b[stop] == ' ' { stop += 1 }
+            let spaces = f.char_w(slot, 32) * (stop - end).to_f32()
+            if line.w + word > width && line.runs.len() > 0 { out.push(std.mem.replace(mut line, Line {})) }
+            if word > width {
+                // Wider than a whole line, such as a long link: break it where it fits.
+                let from = at
+                let w: f32 = 0.0
+                let i = at
+                while i < end {
+                    let d = span.text.decode_char(i)
+                    let cw = f.char_w(slot, d.c)
+                    if w + cw > width && i > from {
+                        line.add(span.text[from..i], w, slot, span)
+                        out.push(std.mem.replace(mut line, Line {}))
+                        from = i
+                        w = 0.0
+                    }
+                    w += cw
+                    i += d.len
+                }
+                line.add(span.text[from..stop], w + spaces, slot, span)
+            } else if slot != MONO && end > at && is_picture(span.text.decode_char(at).c, span.text[at..end]) {
+                line.add(span.text[at..end], word + 1.0, slot, Span { emoji: span.text[at..end].clone(), ..span.clone() })
+                if stop > end { line.add(span.text[end..stop], spaces, slot, span) }
+            } else {
+                line.add(span.text[at..stop], word + spaces, slot, span)
+            }
+            at = stop
+        }
+    }
+    line.hard = true
+    out.push(line)
+    out
+}
+
+/// Something with a fixed place inside a message row.
+pub enum PartKind {
+    Author
+    Text { lines: Vec<Line>, quote: bool, jumbo: bool }
+    Code { lines: Vec<Line> }
+    Rule
+    Notice(str)
+    Edited
+    Interactive
+    Huddle
+    AttHead(str)
+    AttTitle { lines: Vec<Line> }
+    /// `file` is the file to open, or -1 for a link preview.
+    Picture { url: str, w: f32, h: f32, file: i64 }
+    FileCard { file: u64 }
+    /// Pictures side by side: files `from..to`.
+    Gallery { from: u64, to: u64 }
+    Reactions { from: u64, to: u64 }
+    Replies
+    Failed
+}
+
+pub struct Part { kind: PartKind, h: f32, gap: f32 = 4.0, bar: Option<u32> = .None }
+
+@derive(Eq)
+pub enum RowKind { Intro, Older, Date(str), New, Message, ThreadCount(u32), Newer }
+
+pub struct Row {
+    /// Changes whenever anything that is drawn in the row changes.
+    key: u64
+    kind: RowKind
+    ix: u64 = 0
+    compact: bool = false
+    h: f32 = 0.0
+    parts: Vec<Part> = []
+}
+
+/// Left edge of a message's content inside its row.
+pub const BODY_X: f32 = 62.0
+
+/// Largest size that fits `w` by `h` without growing the picture.
+pub fn fit_size(i: ImageRef, w: f32, h: f32) -> (f32, f32) {
+    let (iw, ih) = (std.num.max(i.w, 1).to_f32(), std.num.max(i.h, 1).to_f32())
+    let s: f32 = 1.0
+    if w / iw < s { s = w / iw }
+    if h / ih < s { s = h / ih }
+    let floor: f32 = 24.0
+    (if iw * s < floor { floor } else { iw * s }, if ih * s < floor { floor } else { ih * s })
+}
+
+pub fn pill_width(f: Fonts, r: Reaction) -> f32 { 42.0 + f.width(SMALL, "${r.count}") }
+
+fn text_parts(f: Fonts, text: str, custom: Map<str, str>, width: f32, bar: Option<u32>, mut out: Vec<Part>) {
+    let blocks = parse_rich(text, custom)
+    let jumbo = is_jumbo(blocks)
+    for b in blocks {
+        match b {
+            .Text(s) => {
+                let lines = wrap(f, s, if jumbo { width / 2.0 } else { width })
+                let h = lines.len().to_f32() * if jumbo { JUMBO_H } else { LINE_H }
+                out.push(Part { h, bar, kind: .Text { lines, quote: false, jumbo } })
+            }
+            .Quote(s) => {
+                let lines = wrap(f, s, width - 16.0)
+                out.push(Part { h: lines.len().to_f32() * LINE_H, bar, kind: .Text { lines, quote: true, jumbo: false } })
+            }
+            .Code(c) => {
+                let lines = wrap(f, [Span { text: c.clone(), style: CODE }], width - 18.0)
+                out.push(Part { h: lines.len().to_f32() * CODE_H + 16.0, bar, kind: .Code { lines } })
+            }
+            .Divider => out.push(Part { h: 9.0, bar, kind: .Rule })
+        }
+    }
+}
+
+/// `width` is the whole row; `main` is false in the thread pane.
+pub fn message_parts(f: Fonts, m: Message, compact: bool, custom: Map<str, str>, width: f32, main: bool) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let w = width - BODY_X - 18.0
+    if m.notice {
+        out.push(Part { h: 22.0, kind: .Notice(f.fit(SMALL, notice_text(m.author, plain_text(m.text)).replace("\n", " "), w)) })
+        return out
+    }
+    if !compact { out.push(Part { h: 20.0, kind: .Author }) }
+    if m.huddle is .Some(_) { out.push(Part { h: 52.0, kind: .Huddle }) }
+    else if m.text != "" { text_parts(f, m.text, custom, w, .None, mut out) }
+    if m.edited { out.push(Part { h: 14.0, gap: 1.0, kind: .Edited }) }
+    if m.interactive { out.push(Part { h: 18.0, kind: .Interactive }) }
+    for a in m.attachments {
+        let bar: Option<u32> = .Some(a.color)
+        let aw = (if w > 620.0 { 620.0 } else { w }) - 14.0
+        let head = if a.service != "" && a.author != "" { "${a.service} · ${a.author}" } else { first_of(a.service, a.author, "") }
+        if head != "" { out.push(Part { h: 18.0, bar, kind: .AttHead(f.fit(SMALL, head, aw)) }) }
+        if a.title != "" {
+            let lines = wrap(f, [Span { text: a.title.clone(), style: BOLD, link: a.title_url.clone() }], aw)
+            out.push(Part { h: lines.len().to_f32() * 20.0, bar, kind: .AttTitle { lines } })
+        }
+        if a.text != "" { text_parts(f, a.text, custom, aw, bar, mut out) }
+        if a.image.ok() {
+            let (iw, ih) = fit_size(a.image, if aw < 360.0 { aw } else { 360.0 }, 240.0)
+            out.push(Part { h: ih, bar, kind: .Picture { url: a.image.url.clone(), w: iw, h: ih, file: -1 } })
+        }
+    }
+    file_parts(m, w, mut out)
+    if m.reactions.len() > 0 {
+        let from: u64 = 0
+        let x: f32 = 28.0
+        for i in 0..m.reactions.len() {
+            let pw = pill_width(f, m.reactions[i]) + 4.0
+            if x + pw > w && i > from {
+                out.push(Part { h: 24.0, kind: .Reactions { from, to: i } })
+                from = i
+                x = 28.0
+            }
+            x += pw
+        }
+        out.push(Part { h: 24.0, kind: .Reactions { from, to: m.reactions.len() } })
+    }
+    if m.reply_count > 0 && main { out.push(Part { h: 30.0, kind: .Replies }) }
+    if m.state is .Failed { out.push(Part { h: 18.0, kind: .Failed }) }
+    out
+}
+
+fn file_parts(m: Message, w: f32, mut out: Vec<Part>) {
+    let n = m.files.len()
+    if n == 1 && m.files[0].thumb.ok() {
+        let (iw, ih) = fit_size(m.files[0].thumb, if w < 360.0 { w } else { 360.0 }, 280.0)
+        out.push(Part { h: ih, kind: .Picture { url: m.files[0].thumb.url.clone(), w: iw, h: ih, file: 0 } })
+        return
+    }
+    let i: u64 = 0
+    while i < n {
+        if !m.files[i].thumb.ok() {
+            out.push(Part { h: 54.0, kind: .FileCard { file: i } })
+            i += 1
+            continue
+        }
+        let from = i
+        let x: f32 = 0.0
+        let tall: f32 = 0.0
+        while i < n && m.files[i].thumb.ok() {
+            let (iw, ih) = fit_size(m.files[i].thumb, 200.0, 160.0)
+            if x + iw > w && i > from { break }
+            x += iw + 8.0
+            if ih > tall { tall = ih }
+            i += 1
+        }
+        out.push(Part { h: tall, kind: .Gallery { from, to: i } })
+    }
+}
+
+/// Slack's notices start with the person's name; add it only when it is missing.
+pub fn notice_text(author: str, text: str) -> str {
+    if text.contains(author) || text.starts_with("@") { text.clone() } else { "$author $text" }
+}
+
+@overflow(wrap)
+fn std_mix(h: u64, x: u64) -> u64 {
+    let a = (h ^ x) * 0x9E3779B97F4A7C15
+    a ^ (a >> 29)
+}
+
+@overflow(wrap)
+pub fn hash_text(seed: u64, s: str) -> u64 {
+    let h = seed ^ 0xcbf29ce484222325
+    let b: [u8] = s
+    for c in b { h = (h ^ c.to_u64()) * 0x100000001b3 }
+    std_mix(h, b.len())
+}
+
+/// Changes whenever something that affects how the message is drawn changes.
+pub fn Message.revision(m: Message, compact: bool) -> u64 {
+    let h = hash_text(if compact { 1 } else { 2 }, m.id)
+    h = hash_text(h, m.text)
+    h = hash_text(h, m.author)
+    h = hash_text(h, m.latest_reply)
+    h = std_mix(h, m.reply_count.to_u64())
+    for r in m.reactions { h = std_mix(hash_text(h, r.kind), r.count.to_u64() * 2 + if r.mine { 1 } else { 0 }) }
+    for f in m.files { h = hash_text(h, f.id) }
+    for a in m.attachments { h = hash_text(hash_text(h, a.title), a.text) }
+    if m.huddle is .Some(x) { h = std_mix(h, x.participants.len() * 2 + if x.active { 1 } else { 0 }) }
+    std_mix(h, (if m.edited { 1u64 } else { 0 }) + match m.state { .Sent => 0u64, .Pending => 2, .Failed => 4 })
+}
