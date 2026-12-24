@@ -1,0 +1,299 @@
+namespace slack
+
+fn msg(id: str, ts: f64, user: str, text: str) -> Message { Message { id: id.clone(), ts, channel_id: "C1", user_id: user.clone(), author: user.clone(), text: text.clone(), date: "Today", time: "9:00 AM" } }
+
+fn sample() -> App {
+    let a = App { me: "U1", now: 1_800_000_000, focused: true, active: "C1", online: true }
+    a.space = Workspace { id: "T1", name: "Team", short_name: "T", domain: "team.slack.com" }
+    a.users.insert("U1", User { id: "U1", name: "Me", handle: "me", real_name: "Me" })
+    a.users.insert("U2", User { id: "U2", name: "Jane Doe", handle: "jane", real_name: "Jane Doe" })
+    let ms: Vec<Message> = []
+    for i in 0..60u64 { ms.push(msg("${1000 + i * 400}.000100", (1000 + i * 400).to_f64(), if i % 2 == 0 { "U2" } else { "U1" }, "message number $i with some text in it")) }
+    a.chans = [
+        Conversation { id: "C1", name: "general", kind: .Public, loaded: true, messages: ms, last_read: "99999.0" }
+        Conversation { id: "C2", name: "random", kind: .Public, unread: 2, last_read: "1.0" }
+        Conversation { id: "D1", name: "Jane Doe", kind: .Dm, members: ["U2"] }
+    ]
+    // Fixed widths stand in for the Mac's fonts.
+    for _ in 0..SLOTS * 128 { a.fonts.ascii.push(8.0) }
+    a.sync()
+    a
+}
+
+fn on(mut a: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    a.update(m)
+    if a.refocus { a.refocus = false; c.focus(box_id(a.focus)) }
+    a.sync()
+    move c
+}
+
+fn center(w: ui.Scene<Msg>, id: ui.Id) -> (f32, f32) {
+    let r = w.rect_of(id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn click(mut w: ui.Scene<Msg>, mut a: App, id: ui.Id) {
+    let (x, y) = center(w, id)
+    w.input_with(mut a, .Down { x, y }, draw, on)
+    w.input_with(mut a, .Up { x, y }, draw, on)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+}
+
+fn panes() -> ui.Id { ui.key("root").child("app").child("body").child("panes") }
+
+/// A conversation's row in the sidebar.
+fn side_row(a: App, id: str) -> ui.Id {
+    let want = a.find(id) ?? 0
+    let k = side_items(a).find_index({ s => if s is .Chan(i) { i == want } else { false } }) ?? 0
+    panes().child("side").child("list").child("rows").index(k).child(id).child("r")
+}
+
+test "the sidebar builds the rows on screen and scrolls to the last one" {
+    let a = sample()
+    for i in 0..80u64 { a.chans.push(Conversation { id: "X$i", name: "room-$i", kind: .Public }) }
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(side_row(a, "X0")) is .Some(_) && w.rect_of(side_row(a, "X79")) is .None
+    let (x, y) = center(w, side_row(a, "X0"))
+    w.input_with(mut a, .Wheel { x, y, dy: 9000.0 }, draw, on)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let last = w.rect_of(side_row(a, "X79")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert last.h > 0.0 && last.y > 100.0 && last.y + last.h <= 800.0
+    click(mut w, mut a, side_row(a, "X79"))
+    assert a.active == "X79"
+    w.input_with(mut a, .Wheel { x, y, dy: -9000.0 }, draw, on)
+    assert a.lists[SIDE_LIST.to_u64()] == 0.0
+}
+
+fn has_send(a: App, text: str) -> bool {
+    for c in a.out { if c is .Send { message, .. } { if message.text == text { return true } } }
+    false
+}
+
+test "clicking, typing and scrolling reach the app" {
+    let a = sample()
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    // The wheel moves the message list off the bottom, and "Latest messages" brings it back.
+    assert a.feed.stick
+    let (x, y) = center(w, panes().child("stage").child("conversation").child("feed").child("wheel"))
+    w.input_with(mut a, .Wheel { x, y, dy: -300.0 }, draw, on)
+    assert !a.feed.stick
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    click(mut w, mut a, panes().child("stage").child("conversation").child("feed").child("jump-at").child("jump"))
+    assert a.feed.stick
+    // Typing goes to the composer once it has focus, and Enter sends.
+    click(mut w, mut a, box_id(.Main))
+    w.input_with(mut a, .Commit { text: "hi" }, draw, on)
+    assert a.main.box.text == "hi"
+    w.input_with(mut a, .Key { key: .Enter }, draw, on)
+    assert a.main.box.text == "" && has_send(a, "hi")
+    assert a.chans[0].messages[60].state is .Pending
+    // A sidebar row opens its conversation.
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    click(mut w, mut a, side_row(a, "C2"))
+    assert a.active == "C2" && a.new_since == 1.0
+    // Cmd+K opens the switcher and typing lands in its field; Escape closes it.
+    w.input_with(mut a, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert a.popup is .Switcher
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    click(mut w, mut a, box_id(.Field))
+    w.input_with(mut a, .Commit { text: "gen" }, draw, on)
+    assert a.field.text == "gen"
+    w.input_with(mut a, .Key { key: .Enter }, draw, on)
+    assert a.active == "C1" && a.popup is .None
+}
+
+test "live events: order, duplicates, my own messages and unread counts" {
+    let a = sample()
+    a.receive("C1", msg("90000.000100", 90000.0, "U2", "new"))
+    a.receive("C1", msg("90000.000100", 90000.0, "U2", "new"))
+    assert a.chans[a.find("C1") ?? 0].messages.len() == 61
+    // Mine arrives live before the send call returns: the grey copy goes away, once.
+    a.main.box.set("mine")
+    a.submit(.Main)
+    assert a.chans[a.find("C1") ?? 0].messages.len() == 62
+    a.receive("C1", msg("90001.000100", 90001.0, "U1", "mine"))
+    a.apply(.Sent { id: "C1", temp_id: "pending-1", message: msg("90001.000100", 90001.0, "U1", "mine") })
+    assert a.chans[a.find("C1") ?? 0].messages.len() == 62
+    // Elsewhere: counted, and a DM asks for attention.
+    a.receive("D1", msg("1799999990.000100", 1799999990.0, "U2", "ping"))
+    let d = a.find("D1") ?? 0
+    assert a.chans[d].unread == 1 && a.chans[d].mentions == 1
+    let notified = false
+    for f in a.fx { if f is .Notify { title, body, .. } { notified = title == "U2" && body == "ping" } }
+    assert notified
+    a.update_badge()
+    assert a.badge == "1"
+}
+
+test "reactions can repeat safely" {
+    let list: Vec<Reaction> = []
+    react_to(mut list, "eyes", "U1", true, true)
+    react_to(mut list, "eyes", "U1", true, true)
+    react_to(mut list, "eyes", "U2", false, true)
+    assert list.len() == 1 && list[0].count == 2 && list[0].mine
+    react_to(mut list, "eyes", "U1", true, false)
+    react_to(mut list, "eyes", "U1", true, false)
+    assert list[0].count == 1 && !list[0].mine
+    react_to(mut list, "eyes", "U2", false, false)
+    assert list.len() == 0
+}
+
+test "a fresh page keeps older and unsent messages" {
+    let c = Conversation { id: "C", name: "c", kind: .Public, messages: [msg("1.0", 1.0, "U2", "a"), msg("2.0", 2.0, "U2", "b"), Message { state: .Pending, ..msg("pending-1", 0.0, "U1", "p") }] }
+    merge_loaded(mut c, [msg("2.0", 2.0, "U2", "b"), msg("3.0", 3.0, "U2", "c")], true)
+    assert [m.id.clone() for m in c.messages] == ["1.0", "2.0", "3.0", "pending-1"]
+    assert !c.has_older
+    // No overlap means a gap, so what came before is dropped and can be loaded again.
+    merge_loaded(mut c, [msg("9.0", 9.0, "U2", "z")], true)
+    assert [m.id.clone() for m in c.messages] == ["9.0", "pending-1"] && c.has_older
+}
+
+test "scroll position survives a new message and a new width" {
+    let a = sample()
+    a.update(.Scroll { thread: false, dy: -500.0 })
+    let key = a.feed.rows[a.feed.list.anchor.row].key
+    a.receive("C1", msg("90000.000100", 90000.0, "U2", "new"))
+    a.sync()
+    assert a.feed.rows[a.feed.list.anchor.row].key == key && !a.feed.stick
+    a.update(.Details(.About))
+    a.sync()
+    assert a.feed.rows[a.feed.list.anchor.row].key == key
+}
+
+test "commands, links and times" {
+    assert parse_command("/dnd 30") == .Some(("dnd", "30")) && parse_command("/usr/bin") is .None && parse_command("/ x") is .None
+    assert parse_minutes("2h") == .Some(120) && parse_minutes("off") == .Some(0) && parse_minutes("9x") is .None && parse_minutes("99h") is .None
+    assert archive_link("https://t.slack.com/archives/C1/p1700000000000100?thread_ts=17.1&cid=C1", "t.slack.com") == .Some(("C1", "1700000000.000100", "17.1"))
+    assert archive_link("https://evil.com/archives/C1", "t.slack.com") is .None
+    for hour in [0i64, 9, 16, 23] {
+        let now = 1_766_448_000 + hour * 3600 + 47 * 60
+        let last = now
+        for t in schedule_options(now, 19800) { assert t > last; last = t }
+    }
+    assert safe_name("../../.zshrc") == "_.._.zshrc" && safe_name("..") == "file" && safe_name("Q3 plan.pdf") == "Q3 plan.pdf"
+}
+
+test "autocomplete tokens and ranking" {
+    assert token_at("hi @ja", 6) is .Some(t) && t.from == 3 && t.trigger == '@' && t.query == "ja"
+    assert token_at("me@ja", 5) is .None && token_at("10:30", 5) is .None && token_at("`@ja", 4) is .None
+    assert token_at("/sta", 4) is .Some(_) && token_at("a /sta", 6) is .None
+    assert score("ja do", "Jane Doe") == .Some(4) && score("doe", "Jane Doe") == .Some(2) && score("x", "Jane") is .None
+    let a = sample()
+    a.update(.Type { pane: .Main, text: "@jan" })
+    assert a.main.items.len() == 1
+    a.update(.Key { pane: .Main, key: .Enter, mods: ui.Mods {} })
+    assert a.main.box.text == "@Jane Doe " && a.main.mentions[0].entity == "@U2"
+    a.update(.Submit(.Main))
+    assert has_send(a, "@Jane Doe")
+}
+
+test "the text box edits, selects and undoes" {
+    let t = TextBox { multiline: true }
+    t.insert("hello")
+    t.insert(" ")
+    t.insert("wörld")
+    t.go(true, .Word, true)
+    assert t.selected() == "wörld"
+    t.toggle_mark("*")
+    assert t.text == "hello *wörld*" && t.selected() == "wörld"
+    t.toggle_mark("*")
+    assert t.text == "hello wörld"
+    t.delete(true, .Char)
+    assert t.text == "hello "
+    t.undo_one(false)
+    assert t.text == "hello wörld"
+    t.go(false, .All, false)
+    t.delete(true, .Char)
+    assert t.text == "hello wörl"
+    t.delete(true, .Line)
+    assert t.text == ""
+}
+
+test "the token only goes to Slack" {
+    let dir = std.sync.Mutex.new(Dir {})
+    let q = std.sync.Channel.new<Cmd>(0)
+    let u = std.sync.Channel.new<Update>(0)
+    {
+        let h = Hub { dir, jobs: q, pictures: q, slow: q, updates: u, base: API_BASE, user_token: "", app_token: "", folder: "", cache: "", downloads: "" }
+        assert h.is_trusted("https://files.slack.com/files-pri/T1-F1/a.png")
+        for url in ["http://files.slack.com/a", "https://files.slack.com.evil.co/a", "https://evil.co/https://files.slack.com/", "https://avatars.slack-edge.com/a.png"] { assert !h.is_trusted(url) }
+    }
+    std.sync.Channel.release(move q)
+    std.sync.Channel.release(move u)
+    let _ = std.sync.Mutex.into_inner(move dir)
+}
+
+test "message text is selected by dragging and copied with its own line breaks" {
+    let a = sample()
+    a.chans[0].messages = [msg("50.0", 50.0, "U2", "first *line* here\nsecond line :tada: end")]
+    a.relay = true
+    a.dirty = true
+    a.sync()
+    let r = a.feed.rows.find_index({ r => r.kind is .Message }) ?? 99
+    // Below the author line (20 + 4 pt), characters are 8 pt wide.
+    a.update(.SelectFrom { ts: "50.0", thread: false, row: r, x: 49.0, y: 30.0, clicks: 1 })
+    a.update(.SelectTo { row: r, x: 49.0, y: 52.0 })
+    a.update(.SelectDone)
+    assert a.selected() == "line here\nsecond"
+    a.update(.Key { pane: .Main, key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+    let copied = ""
+    for f in a.fx { if f is .Copy(t) { copied = t.clone() } }
+    assert copied == "line here\nsecond"
+    // Backwards works the same, and a double click takes the word.
+    a.update(.SelectFrom { ts: "50.0", thread: false, row: r, x: 49.0, y: 52.0, clicks: 1 })
+    a.update(.SelectTo { row: r, x: 49.0, y: 30.0 })
+    assert a.selected() == "line here\nsecond"
+    a.update(.SelectFrom { ts: "50.0", thread: false, row: r, x: 60.0, y: 30.0, clicks: 2 })
+    assert a.selected() == "line"
+}
+
+test "right clicks open menus, drops attach, notifications jump" {
+    let a = sample()
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    // A press on a message's text starts a selection and leaves the keyboard with the composer.
+    let at = a.feed.list.shown()
+    let body = panes().child("stage").child("conversation").child("feed").child("wheel").child("rows")
+    assert w.rect_of(body) is .Some(_) && at.end > at.first
+    a.update(.PopAt { popup: .MessageMenu { ts: a.chans[0].messages[3].id.clone(), thread: false }, x: 1200.0, y: 780.0 })
+    assert a.popup is .MessageMenu { .. } && a.menu_x == 1200.0
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let card = w.rect_of(ui.key("root").child("popup").child("at").child("card")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert card.x > 100.0 && card.x + card.w <= 1240.0 && card.y + card.h <= 800.0
+    a.update(.Menu(.Reply))
+    assert a.right is .Thread(_)
+    a.update(.Dropped { files: ["/tmp/a.png"], x: 1000.0 })
+    a.update(.Dropped { files: ["/tmp/b.png"], x: 400.0 })
+    assert a.reply.uploads.len() == 1 && a.main.uploads.len() == 1
+    a.update(.Notified("C2|77.0|"))
+    assert a.active == "C2" && a.jump_to == "77.0"
+}
+
+test "reading a conversation clears its notifications" {
+    let a = sample()
+    a.receive("D1", msg("1799999990.000100", 1799999990.0, "U2", "ping"))
+    a.update(.Open("D1"))
+    a.apply(.ChannelLoaded { id: "D1", messages: [], counted: false, unread: 0, mentions: 0, last_read: "", has_older: false })
+    let cleared = false
+    for f in a.fx { if f is .Dismiss(ids) { cleared = ids.len() == 1 && ids[0] == "D1|1799999990.000100|" } }
+    assert cleared
+}
+
+test "long lists stop at their ends and old settings still load" {
+    let a = sample()
+    a.update(.List { which: BROWSE_LIST, dy: 500.0, most: 120.0 })
+    assert a.lists[1] == 120.0
+    a.update(.List { which: BROWSE_LIST, dy: -500.0, most: 120.0 })
+    assert a.lists[1] == 0.0
+    let p = std.json.decode<Prefs>(r#"{"theme":2,"last_channel":"C1","starred":[],"muted":[],"drafts":{},"recent_emoji":["eyes"],"notifications_off":false,"w":900.0,"h":700.0}"#)?
+    assert p.theme == 2 && p.display == "" && p.w == 900.0
+    assert token_in("app: xapp-1-A123-456-abcdef\nxoxp-111-222-333-abc", "xoxp-") == "xoxp-111-222-333-abc"
+    assert token_in("xoxb-111-222-333-abc", "xoxp-") == ""
+}

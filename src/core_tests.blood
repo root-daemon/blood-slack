@@ -1,0 +1,209 @@
+namespace slack
+
+fn js(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+fn fake() -> Dir {
+    let d = Dir { me: "U1" }
+    let _ = d.add_user(js(r#"{"id":"U1","name":"me","profile":{"display_name":"Me"}}"#))
+    let _ = d.add_user(js(r#"{"id":"U2","name":"jane.doe","profile":{"display_name":"","real_name":"Jane Doe","image_72":"https://a.co/72.png"}}"#))
+    let _ = d.add_user(js(r#"{"id":"U3","name":"jane","profile":{"display_name":"Jane"}}"#))
+    d.channel_names.insert("C1", "general")
+    d.channel_names.insert("C2", "general-dev")
+    d.groups.insert("S1", Group { handle: "eng", mine: true })
+    d.groups.insert("S2", Group { handle: "ops", mine: false })
+    d
+}
+
+fn send(text: str) -> str { to_slack(text, [], fake()) }
+
+test "emoji names resolve, with tones and aliases" {
+    assert emoji_for("tada") == "🎉"
+    assert emoji_for("+1::skin-tone-3") == "👍🏼"
+    assert emoji_for("face_with_rolling_eyes") == "🙄"
+    assert emoji_for("party_blob") == ":party_blob:"
+    assert emoji_for("simple_smile") == emoji_for("slightly_smiling_face")
+    let at: u64 = 0
+    let last = ""
+    let n: u64 = 0
+    while at < EMOJI.len() {
+        let (row, next) = emoji_line(at)
+        assert last == "" || last.cmp(row.name) is .Less
+        assert emoji_for(row.name) == row.ch
+        last = row.name.clone()
+        at = next
+        n += 1
+    }
+    assert n == 1967
+}
+
+test "mentions, links and entities" {
+    let d = fake()
+    assert to_ui("hi <@U2> in <#C1> &amp; <!here> <!subteam^S1>", d) == "hi [@Jane Doe](slack-user:U2) in [#general](slack-channel:C1) & [@here](slack-group:here) [@eng](slack-group:subteam^S1)"
+    assert to_ui("<https://a.co/x?a=1&amp;b=2|docs>", d) == "[docs](https://a.co/x?a=1&b=2)"
+    assert plain_text(to_ui("<@U9|bob> <#C9> <https://a.co|x>", d)) == "@bob #private-channel x"
+}
+
+test "urls with parentheses stay whole" {
+    let ui = to_ui("<https://en.wikipedia.org/wiki/Rust_(lang)>", fake())
+    let .Some(l) = find_link(ui, 0) else { assert false
+ return }
+    assert l.end == ui.len()
+    assert ui[l.target_from..l.target_to] == "https://en.wikipedia.org/wiki/Rust_(lang)"
+    assert to_ui("<https://a.co/(x>", fake()).contains("https://a.co/%28x")
+}
+
+test "emoji but not times or custom names" {
+    assert to_ui(":tada: :+1::skin-tone-3: 10:30:15 :party_blob:", fake()) == "🎉 👍🏼 10:30:15 :party_blob:"
+}
+
+test "code is left alone" {
+    assert to_ui("`a *b* :tada: &lt;T&gt;`", fake()) == "`a *b* :tada: <T>`"
+    assert send("`@Jane Doe **x**`") == "`@Jane Doe **x**`"
+}
+
+test "sending mrkdwn" {
+    assert send("**hey** @Jane Doe, see #general & [docs](https://a.co) <b>") == "*hey* <@U2>, see <#C1> &amp; <https://a.co|docs> &lt;b&gt;"
+    assert send("me@Jane Doe @here") == "me@Jane Doe @here"
+    assert send("<!channel> <@U1>") == "&lt;!channel&gt; &lt;@U1&gt;"
+    assert send("[x](slack-group:channel)") == "[x](slack-group:channel)"
+    let picked: Vec<Mention> = [Mention { label: "@Jane Doe", entity: "@U7" }, Mention { label: "@here", entity: "!here" }]
+    assert to_slack("@Jane Doe @here @hereafter", picked, fake()) == "<@U7> <!here> @hereafter"
+}
+
+test "editing round trips" {
+    let original = "hi <@U2>, <!here> read <https://a.co|docs> in <#C1> *now*"
+    let (text, mentions) = to_editable(to_ui(original, fake()))
+    assert text == "hi @Jane Doe, @here read [docs](https://a.co) in #general *now*"
+    assert to_slack(text, mentions, fake()) == original
+}
+
+test "only web and mail links open" {
+    assert is_openable_url("https://a.co") && !is_openable_url("file:///etc/passwd")
+    assert find_link("[x](file:///etc/passwd)", 0) is .None
+    assert find_link("[x](javascript:alert)", 0) is .None
+}
+
+test "block kit becomes text" {
+    let blocks = js(r#"[{"type":"header","text":{"type":"plain_text","text":"Deploy :rocket:"}},{"type":"section","text":{"type":"mrkdwn","text":"*ok* by <@U2>"},"fields":[{"type":"mrkdwn","text":"a"}]},{"type":"divider"},{"type":"actions","elements":[{"type":"button","text":{"type":"plain_text","text":"View"},"url":"https://a.co"},{"type":"button","text":{"type":"plain_text","text":"Approve"},"action_id":"x"}]}]"#)
+    let (text, interactive) = blocks_to_ui(blocks, fake())
+    assert text == "*Deploy 🚀*\n*ok* by [@Jane Doe](slack-user:U2)\na\n---\n[View](https://a.co)"
+    assert interactive
+}
+
+test "rich text lists and styles" {
+    let blocks = js(r#"[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"bold ","style":{"bold":true}},{"type":"emoji","name":"tada"}]},{"type":"rich_text_list","style":"ordered","indent":1,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"one"}]}]},{"type":"rich_text_quote","elements":[{"type":"text","text":"q"}]}]}]"#)
+    let (text, _) = blocks_to_ui(blocks, fake())
+    assert text == "*bold* 🎉\n    1. one\n> q"
+}
+
+test "mentions pick the longest unambiguous name" {
+    let d = fake()
+    assert d.match_user("Jane Doe, hi") is .Some(a) && a.0 == "U2" && a.1 == 8
+    assert d.match_user("jane hi") is .Some(b) && b.0 == "U3" && b.1 == 4
+    assert d.match_user("janet") is .None
+    assert d.match_channel("general-dev!") is .Some(c) && c.0 == "C2" && c.1 == 11
+    let _ = d.add_user(js(r#"{"id":"U4","name":"jane2","profile":{"display_name":"Jane"}}"#))
+    assert d.match_user("Jane Smith") is .None
+}
+
+test "conversations" {
+    let d = fake()
+    let .Some(im) = d.conversation(js(r#"{"id":"D1","is_im":true,"user":"U2"}"#)) else { assert false
+ return }
+    assert im.name == "Jane Doe" && im.kind == .Dm && im.peer("U1") == "U2"
+    let .Some(me) = d.conversation(js(r#"{"id":"D3","is_im":true,"user":"U1"}"#)) else { assert false
+ return }
+    assert me.name == "Me (you)" && me.peer("U1") == "U1"
+    let .Some(g) = d.conversation(js(r#"{"id":"G1","is_mpim":true,"name":"mpdm-me--jane.doe--jane-1"}"#)) else { assert false
+ return }
+    assert g.name == "Jane Doe, Jane" && g.kind == .GroupDm
+    assert d.conversation(js(r#"{"id":"D2","is_im":true,"user":"U9","is_user_deleted":true}"#)) is .None
+    let .Some(p) = d.conversation(js(r#"{"id":"C9","name":"exec","is_private":true,"topic":{"value":"see <https://a.co|board>"}}"#)) else { assert false
+ return }
+    assert p.kind == .Private && p.topic == "see board"
+}
+
+test "messages" { provide { std.sys.Clock.Live } { check_messages() } }
+
+fn check_messages() needs { std.sys.Clock } {
+    let d = fake()
+    let .Some(m) = d.message(js(r#"{"ts":"1700000000.000100","user":"U2","text":"hi <@U1>","thread_ts":"1700000000.000100","reply_count":3,"reactions":[{"name":"+1","count":2,"users":["U1","U3"]}],"files":[{"id":"F1","name":"a.png","mimetype":"image/png","thumb_480":"https://files.slack.com/t","thumb_480_w":480,"thumb_480_h":200}]}"#), "C1") else { assert false
+ return }
+    assert m.parent_id == "" && m.reply_count == 3 && m.mentions_me && m.author == "Jane Doe" && m.initials == "JD"
+    assert m.reactions[0].mine && m.files[0].thumb.h == 200
+    let .Some(r) = d.message(js(r#"{"ts":"2.1","user":"U2","text":"x","thread_ts":"1.1","parent_user_id":"U1"}"#), "C1") else { assert false
+ return }
+    assert r.parent_id == "1.1" && r.mentions_me
+    let .Some(bot) = d.message(js(r#"{"ts":"2.1","bot_id":"B1","username":"CI","attachments":[{"title":"Build","text":"*ok*","color":"ff0000"}]}"#), "C1") else { assert false
+ return }
+    assert bot.author == "CI" && bot.attachments[0].title == "Build" && bot.attachments[0].color == 0xFF0000 && bot.is_bot
+    let .Some(app) = d.message(js(r#"{"ts":"1.1","user":"U2","text":"Hi, with interactive elements","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"*Hi*"}},{"type":"actions","elements":[{"type":"button","text":{"text":"Go"}}]}]}"#), "C1") else { assert false
+ return }
+    assert app.text == "*Hi*" && app.interactive
+    let .Some(h) = d.message(js(r#"{"ts":"1.1","user":"U2","subtype":"huddle_thread","text":"A huddle started","room":{"has_ended":false,"date_start":5,"date_end":0,"participants":["U2"]}}"#), "C1") else { assert false
+ return }
+    assert h.huddle is .Some(room) && room.active && room.participants.len() == 1
+    assert d.mentions_me("<!subteam^S1|@eng>") && !d.mentions_me("<!subteam^S2>") && d.mentions_me("<!here>")
+}
+
+test "unread counts follow Slack" { provide { std.sys.Clock.Live } { check_unread() } }
+
+fn check_unread() needs { std.sys.Clock } {
+    let d = fake()
+    let ms: Vec<Message> = []
+    for t in [r#"{"ts":"10.0","user":"U2","text":"a"}"#, r#"{"ts":"20.0","user":"U1","text":"mine"}"#, r#"{"ts":"25.0","user":"U2","subtype":"channel_join","text":"joined"}"#, r#"{"ts":"30.0","user":"U2","text":"<@U1>"}"#] {
+        if d.message(js(t), "C1") is .Some(m) { ms.push(m.clone()) }
+    }
+    assert ms.len() == 4
+    assert count_unread(js(r#"{"last_read":"5.0"}"#), ms, "U1") == (2, 1)
+    assert count_unread(js(r#"{"last_read":"15.0"}"#), ms, "U1") == (1, 1)
+    assert count_unread(js(r#"{"last_read":"0000000000.000000"}"#), ms, "U1") == (0, 0)
+    assert count_unread(js(r#"{"last_read":"5.0","is_open":false}"#), ms, "U1") == (0, 0)
+    assert count_unread(js(r#"{"is_im":true,"last_read":"0000000000.000000","unread_count_display":3}"#), ms, "U1") == (3, 3)
+}
+
+fn shape(text: str) -> str {
+    let custom: Map<str, str> = Map.new()
+    custom.insert("blob", "x")
+    let out = ""
+    for b in parse_rich(text, custom) {
+        match b {
+            .Text(s) => { out.push("T"); for x in s { out.push("{${x.text}|${x.style}|${x.link}|${x.emoji}}") } }
+            .Quote(s) => { out.push("Q"); for x in s { out.push("{${x.text}|${x.style}}") } }
+            .Code(c) => out.push("C{$c}")
+            .Divider => out.push("D")
+        }
+    }
+    out
+}
+
+test "rich text parsing" {
+    assert shape("a *b _c_* ~d~ `e*f*`") == "T{a |0||}{b |1||}{c|3||}{ |0||}{d|4||}{ |0||}{e*f*|8||}"
+    assert shape("snake_case 2*3*4") == "T{snake_case 2*3*4|0||}"
+    assert shape("x\n> q\n> r\n---\n```\ncode\n```\ny") == "T{x|0||}Q{q\nr|0}DC{code}T{y|0||}"
+    assert shape("see https://a.co/b. :blob: :other:") == "T{see |0||}{https://a.co/b|0|https://a.co/b|}{. |0||}{:blob:|0||blob}{ :other:|0||}"
+    assert shape("[@Jo](slack-user:U1) hi") == "T{@Jo|0|slack-user:U1|}{ hi|0||}"
+    assert preview("*hi* [@Jo](slack-user:U1)") == "hi @Jo"
+    let none: Map<str, str> = Map.new()
+    assert is_jumbo(parse_rich("🎉 👍🏼", none)) && !is_jumbo(parse_rich("🎉 yes", none))
+}
+
+test "names, sizes, times" {
+    assert initials("Jane van Doe") == "JD" && initials("lee") == "LE" && initials("") == "?"
+    assert human_size(999) == "999 B" && human_size(2_500_000) == "2.5 MB"
+    assert ts_num("1700000000.000100") > 1700000000.00009 && ts_num("pending-1") == 0.0
+    assert avatar_color("U1") == 0x4A154B || avatar_color("U1") > 0
+}
+
+test "saved certificates come back whole or not at all" {
+    let certs: Vec<Vec<u8>> = [[1u8, 2u8, 3u8], [4u8]]
+    let denied: Vec<Vec<u8>> = [[9u8, 9u8]]
+    let b: Vec<u8> = encode_roots("mac 1", certs, denied).view_of().to_vec()
+    let back = decode_roots(b, "mac 1")
+    if back is .Some(.Der { certs: c, ca_only, denied: d }) { assert(c == certs && ca_only && d == denied) } else { assert(false) }
+    assert(decode_roots(b, "mac 2") is .None)
+    // Cut short or with something added, at every length.
+    for n in 0..b.len() { assert(decode_roots(b[0..n], "mac 1") is .None) }
+    b.push(0u8)
+    assert(decode_roots(b, "mac 1") is .None)
+}
