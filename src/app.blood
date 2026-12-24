@@ -71,6 +71,14 @@ pub struct Feed {
     view: f32 = 500.0
     /// Follow new messages at the bottom.
     stick: bool = true
+    /// The conversation, message ids and "New" line the rows were made from, so a change to a
+    /// few messages only lays those out again.
+    of: str = ""
+    ids: Vec<str> = []
+    /// Their Slack times, unsent messages last.
+    tss: Vec<f64> = []
+    since: f64 = 0.0
+    new_at: Option<u64> = .None
 }
 
 pub struct Pic {
@@ -207,6 +215,8 @@ pub struct App {
     /// The open thread, its first message included.
     replies: Vec<Message> = []
     dirty: bool = true
+    /// Messages of the open conversation added, changed or removed since the rows were made.
+    touched: Vec<str> = []
     /// Row heights depend on the width they were made for.
     laid_w: f32 = 0.0
     /// Lay every row out again; the old ones only say what was on screen.
@@ -513,13 +523,13 @@ pub fn App.apply(mut a: App, move u: Update) {
             if a.find(id) is .Some(i) {
                 for m in mut a.chans[i].messages { if m.id == parent_id && m.reply_count < count { m.reply_count = count } }
             }
-            a.dirty = true
+            a.touch(parent_id)
         }
         .Received { id, message } => a.receive(id, message)
         .Changed { id, message } => {
             if a.find(id) is .Some(i) { replace_in(mut a.chans[i].messages, message) }
             replace_in(mut a.replies, message)
-            a.dirty = true
+            if id == a.active { a.touch(message.id) }
         }
         .Deleted { id, ts } => {
             if a.find(id) is .Some(i) { drop_message(mut a.chans[i].messages, ts) }
@@ -530,18 +540,20 @@ pub fn App.apply(mut a: App, move u: Update) {
                 if a.find(id) is .Some(i) {
                     for m in mut a.chans[i].messages { if m.id == parent && m.reply_count > 0 { m.reply_count -= 1 } }
                 }
+                if id == a.active { a.touch(parent) }
             }
-            a.dirty = true
+            if id == a.active { a.touch(ts) }
         }
         .Sent { id, temp_id, message } => {
             if a.find(id) is .Some(i) { drop_message(mut a.chans[i].messages, temp_id) }
             a.replies.retain { m => m.id != temp_id }
+            if id == a.active { a.touch(temp_id) }
             a.receive(id, message)
         }
         .SendFailed { id, temp_id, error } => {
             if a.find(id) is .Some(i) { for m in mut a.chans[i].messages { if m.id == temp_id { m.state = .Failed } } }
             for m in mut a.replies { if m.id == temp_id { m.state = .Failed } }
-            a.dirty = true
+            if id == a.active { a.touch(temp_id) }
             a.say("Message not sent: $error", true)
         }
         .ReactionChanged { id, ts, kind, user, added } => a.set_reaction(id, ts, kind, user, added)
@@ -691,9 +703,13 @@ fn replace_in(mut list: Vec<Message>, m: Message) {
     }
 }
 
-/// The live event for a message I sent can arrive before the send call returns.
-fn drop_first_pending(mut list: Vec<Message>) {
-    if list.find_index({ m => m.state is .Pending }) is .Some(i) { let _ = list.try_remove(i) }
+/// The live event for a message I sent can arrive before the send call returns. Gives the id
+/// of the message it dropped, or "".
+fn drop_first_pending(mut list: Vec<Message>) -> str {
+    let i = list.find_index({ m => m.state is .Pending }) ?? return ""
+    let id = list[i].id.clone()
+    let _ = list.try_remove(i)
+    id
 }
 
 fn App.receive(mut a: App, id: str, move m: Message) {
@@ -707,9 +723,10 @@ fn App.receive(mut a: App, id: str, move m: Message) {
         let open = id == a.active && a.right == .Thread(m.parent_id.clone())
         visible = in_view && open
         if open {
-            if mine { drop_first_pending(mut a.replies) }
+            if mine { let _ = drop_first_pending(mut a.replies) }
             is_new = upsert(mut a.replies, m.clone())
         }
+        if id == a.active { a.touch(m.parent_id) }
         for p in mut a.chans[i].messages {
             if p.id != m.parent_id { continue }
             my_thread = p.user_id == a.me || p.reply_users.contains(a.me)
@@ -720,7 +737,11 @@ fn App.receive(mut a: App, id: str, move m: Message) {
             }
         }
     } else {
-        if mine { drop_first_pending(mut a.chans[i].messages) }
+        if mine {
+            let dropped = drop_first_pending(mut a.chans[i].messages)
+            if id == a.active && dropped != "" { a.touch(dropped) }
+        }
+        if id == a.active { a.touch(m.id) }
         is_new = !a.chans[i].messages.any { x => x.id == m.id }
         if m.ts > a.chans[i].last_activity { a.chans[i].last_activity = m.ts }
         // While looking at old messages, new ones wait below "Jump to latest".
@@ -732,7 +753,6 @@ fn App.receive(mut a: App, id: str, move m: Message) {
         if mine { a.chans[i].unread = 0; a.chans[i].mentions = 0 }
         if id == a.active && mine && a.feed.stick { a.new_since = 0.0 }
     }
-    if id == a.active { a.dirty = true }
     if is_new && !mine && !visible { a.maybe_notify(i, m, my_thread) }
     if m.parent_id == "" {
         a.mark_read()
@@ -774,7 +794,7 @@ fn App.set_reaction(mut a: App, id: str, ts: str, kind: str, user: str, added: b
     let mine = user == a.me
     if a.find(id) is .Some(i) { for m in mut a.chans[i].messages { if m.id == ts { react_to(mut m.reactions, kind, user, mine, added) } } }
     for m in mut a.replies { if m.id == ts { react_to(mut m.reactions, kind, user, mine, added) } }
-    if id == a.active { a.dirty = true }
+    if id == a.active { a.touch(ts) }
 }
 
 /// Safe to repeat, because my own reactions arrive both locally and as a live event.
@@ -1153,50 +1173,15 @@ fn App.make_rows(mut a: App, thread: bool, width: f32, move old: Vec<Row>) -> Ve
     let out: Vec<Row> = []
     let i = a.find(a.active) ?? return out
     let n = if thread { a.replies.len() } else { a.chans[i].messages.len() }
-    if !thread {
-        if a.chans[i].has_older { out.push(Row { key: 1, kind: .Older, h: 44.0 }) }
-        else if a.chans[i].loaded {
-            let about = "${a.chans[i].name}${a.chans[i].purpose}"
-            out.push(Row { key: hash_text(3, about), kind: .Intro, h: if a.chans[i].kind is .Dm { 150.0 } else { 92.0 } })
-        }
-    }
+    if !thread { if a.head_row(i) is .Some(r) { out.push(r) } }
     let new_shown = thread || a.new_since == 0.0
     let prev: Option<u64> = .None
     for k in 0..n {
-        let m = if thread { a.replies[k].clone() } else { a.chans[i].messages[k].clone() }
-        if !thread {
-            let same = if prev is .Some(p) { a.chans[i].messages[p].date == m.date } else { false }
-            if !same {
-                out.push(Row { key: hash_text(5, m.date), kind: .Date(m.date.clone()), h: 42.0 })
-                prev = .None
-            }
-            if !new_shown && is_unread(m, a.new_since, a.me) {
-                out.push(Row { key: 7, kind: .New, h: 18.0 })
-                new_shown = true
-                prev = .None
-            }
-        }
-        let compact = false
-        if prev is .Some(p) { compact = same_day_close(if thread { a.replies[p] } else { a.chans[i].messages[p] }, m) }
-        if thread && k == 1 { compact = false }
-        a.fonts.learn(m.text)
-        a.fonts.learn(m.author)
-        for x in m.attachments { a.fonts.learn(x.title); a.fonts.learn(x.text) }
-        let key = m.revision(compact)
-        if known.get_cloned(key) is .Some(at) {
-            let row = std.Vec.replace(mut old, at, Row { key: 0, kind: .New }) ?? Row { key: 0, kind: .New }
-            row.ix = k
-            out.push(row)
-        } else {
-            let parts = message_parts(a.fonts, m, compact, a.custom, width, !thread)
-            let h: f32 = if compact { 6.0 } else { 12.0 }
-            for x in 0..parts.len() { h += parts[x].h + if x > 0 { parts[x].gap } else { 0.0 } }
-            if !compact && !m.notice && h < 48.0 { h = 48.0 }
-            out.push(Row { key, kind: .Message, ix: k, compact, h, parts })
-        }
-        prev = .Some(k)
+        let (p, shown) = a.add_rows(thread, i, k, prev, new_shown, width, known, mut old, mut out)
+        prev = p
+        new_shown = shown
         if thread && k == 0 {
-            let count = std.num.max(m.reply_count, (n - 1).to_u32())
+            let count = std.num.max(a.replies[0].reply_count, (n - 1).to_u32())
             out.push(Row { key: 9 + count.to_u64() * 16, kind: .ThreadCount(count), h: 32.0 })
             prev = .None
         }
@@ -1205,18 +1190,265 @@ fn App.make_rows(mut a: App, thread: bool, width: f32, move old: Vec<Row>) -> Ve
     out
 }
 
+/// The row above a conversation's first message: more to load, or what the conversation is.
+fn App.head_row(a: App, i: u64) -> Option<Row> {
+    if a.chans[i].has_older { return .Some(Row { key: 1, kind: .Older, h: 44.0 }) }
+    if !a.chans[i].loaded { return .None }
+    let about = "${a.chans[i].name}${a.chans[i].purpose}"
+    .Some(Row { key: hash_text(3, about), kind: .Intro, h: if a.chans[i].kind is .Dm { 150.0 } else { 92.0 } })
+}
+
+/// Adds message `k`'s rows to `out`: its date and the "New" line when they belong above it, then
+/// the message itself, taken from `old` when nothing drawn in it changed. `prev` is the message
+/// it may follow closely; gives what `prev` and `new_shown` become.
+fn App.add_rows(mut a: App, thread: bool, i: u64, k: u64, after: Option<u64>, shown: bool, width: f32, known: Map<u64, u64>, mut old: Vec<Row>, mut out: Vec<Row>) -> (Option<u64>, bool) {
+    let prev = after
+    let new_shown = shown
+    let m = if thread { a.replies[k].clone() } else { a.chans[i].messages[k].clone() }
+    if !thread {
+        let same = if prev is .Some(p) { a.chans[i].messages[p].date == m.date } else { false }
+        if !same {
+            out.push(Row { key: hash_text(5, m.date), kind: .Date(m.date.clone()), h: 42.0 })
+            prev = .None
+        }
+        if !new_shown && is_unread(m, a.new_since, a.me) {
+            out.push(Row { key: 7, kind: .New, h: 18.0 })
+            new_shown = true
+            prev = .None
+        }
+    }
+    let compact = false
+    if prev is .Some(p) { compact = same_day_close(if thread { a.replies[p] } else { a.chans[i].messages[p] }, m) }
+    if thread && k == 1 { compact = false }
+    a.fonts.learn(m.text)
+    a.fonts.learn(m.author)
+    for x in m.attachments { a.fonts.learn(x.title); a.fonts.learn(x.text) }
+    let key = m.revision(compact)
+    if known.get_cloned(key) is .Some(at) {
+        let row = std.Vec.replace(mut old, at, Row { key: 0, kind: .New }) ?? Row { key: 0, kind: .New }
+        row.ix = k
+        out.push(row)
+    } else {
+        let parts = message_parts(a.fonts, m, compact, a.custom, width, !thread)
+        let h: f32 = if compact { 6.0 } else { 12.0 }
+        for x in 0..parts.len() { h += parts[x].h + if x > 0 { parts[x].gap } else { 0.0 } }
+        if !compact && !m.notice && h < 48.0 { h = 48.0 }
+        out.push(Row { key, kind: .Message, ix: k, compact, h, parts })
+    }
+    (.Some(k), new_shown)
+}
+
+/// Where message `id` is in `list`. Sent messages are kept in Slack-time order with the unsent
+/// ones after them, so look there by time first, and at every message when it is not there.
+fn index_by_ts(list: Vec<Message>, id: str) -> Option<u64> {
+    let ts = ts_num(id)
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid].is_sent() && list[mid].ts < ts { lo = mid + 1 } else { hi = mid }
+    }
+    for k in (if lo > 0 { lo - 1 } else { 0 })..std.num.min(lo + 2, list.len()) { if list[k].id == id { return .Some(k) } }
+    list.find_index { m => m.id == id }
+}
+
+/// The same for the message ids and times the rows were made from.
+fn index_by_ts_in(ids: Vec<str>, tss: Vec<f64>, id: str) -> Option<u64> {
+    let ts = ts_num(id)
+    let lo: u64 = 0
+    let hi = ids.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if tss[mid] < ts { lo = mid + 1 } else { hi = mid }
+    }
+    for k in (if lo > 0 { lo - 1 } else { 0 })..std.num.min(lo + 2, ids.len()) { if ids[k] == id { return .Some(k) } }
+    ids.find_index { x => x == id }
+}
+
+/// The first row of message `k`: its date or "New" line when it has one.
+fn first_row_of(rows: Vec<Row>, k: u64) -> u64 {
+    let lo: u64 = if rows.len() > 0 && rows[0].kind is .Older | .Intro { 1 } else { 0 }
+    let hi = rows.len()
+    // Message rows are in message order; the others sit just above the message they belong to.
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = mid
+        while at < rows.len() && !(rows[at].kind is .Message) { at += 1 }
+        if at < rows.len() && rows[at].ix < k { lo = at + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Notes that a message of the open conversation was added, changed or removed, so only its rows
+/// are made again. Many at once are cheaper to make all over.
+fn App.touch(mut a: App, id: str) {
+    if a.touched.len() >= 256 { a.dirty = true; return }
+    if !a.touched.contains(id) { a.touched.push(id.clone()) }
+}
+
+/// Makes again only the rows of the messages that changed since the rows were made, when
+/// nothing else they depend on did. False when every row has to be made again.
+fn App.patch_rows(mut a: App, width: f32) -> bool {
+    let i = a.find(a.active) ?? return false
+    let total = a.feed.rows.len()
+    if a.relay || a.feed.of != a.active || a.feed.since != a.new_since || total == 0 || a.feed.list.len() != total { return false }
+    // The rows above the first message and below the last must not change.
+    let head = a.head_row(i)
+    let had_head = a.feed.rows[0].kind is .Older | .Intro
+    if head is .Some(h) { if !had_head || a.feed.rows[0].key != h.key || a.feed.rows[0].h != h.h { return false } }
+    else if had_head { return false }
+    if a.chans[i].has_newer != (a.feed.rows[total - 1].kind is .Newer) { return false }
+    let n_old = a.feed.ids.len()
+    let n = a.chans[i].messages.len()
+    // The span of messages that changed: `from` is the first, then `end_old`/`end` end it.
+    let from = std.num.min(n_old, n)
+    let end_old: u64 = 0
+    let end: u64 = 0
+    for t in a.touched {
+        if index_by_ts_in(a.feed.ids, a.feed.tss, t) is .Some(k) { from = std.num.min(from, k); end_old = std.num.max(end_old, k + 1) }
+        if index_by_ts(a.chans[i].messages, t) is .Some(k) { from = std.num.min(from, k); end = std.num.max(end, k + 1) }
+    }
+    // Messages after the span stay as they were; the first of them also follows a changed one.
+    let after = std.num.min(n_old - std.num.max(end_old, from), n - std.num.max(end, from))
+    if after > 0 { after -= 1 }
+    let end_old = n_old - after
+    let end = n - after
+    // The "New" line moves only when it was below the first change.
+    let new_shown = a.new_since == 0.0
+    let new_at = a.feed.new_at
+    if !new_shown {
+        if new_at is .Some(x) { if x >= from { return false } else { new_shown = true } }
+    }
+    let at = if from < n_old { first_row_of(a.feed.rows, from) } else if a.chans[i].has_newer { total - 1 } else { total }
+    let stop = if end_old < n_old { first_row_of(a.feed.rows, end_old) } else if a.chans[i].has_newer { total - 1 } else { total }
+    let known: Map<u64, u64> = Map.new()
+    for r in at..stop { known.insert(a.feed.rows[r].key, r) }
+    let old = std.mem.take(mut a.feed.rows)
+    let made: Vec<Row> = []
+    let prev: Option<u64> = if from > 0 { .Some(from - 1) } else { .None }
+    for k in from..end {
+        let shown = new_shown
+        let (p, s) = a.add_rows(false, i, k, prev, new_shown, width, known, mut old, mut made)
+        prev = p
+        new_shown = s
+        if s && !shown { new_at = .Some(k) }
+    }
+    a.feed.rows = old
+    a.feed.new_at = new_at
+    // Keep the ids and times in step with the rows.
+    if end == end_old {
+        for k in from..end { a.feed.ids[k] = a.chans[i].messages[k].id.clone(); a.feed.tss[k] = if a.chans[i].messages[k].is_sent() { a.chans[i].messages[k].ts } else { 1e300 } }
+    } else {
+        let ids_tail: Vec<str> = []
+        let tss_tail: Vec<f64> = []
+        while a.feed.ids.len() > end_old { ids_tail.push(a.feed.ids.pop() ?? ""); tss_tail.push(a.feed.tss.pop() ?? 0.0) }
+        a.feed.ids.truncate(from)
+        a.feed.tss.truncate(from)
+        for k in from..end { a.feed.ids.push(a.chans[i].messages[k].id.clone()); a.feed.tss.push(if a.chans[i].messages[k].is_sent() { a.chans[i].messages[k].ts } else { 1e300 }) }
+        while ids_tail.len() > 0 { a.feed.ids.push(ids_tail.pop() ?? ""); a.feed.tss.push(tss_tail.pop() ?? 0.0) }
+    }
+    a.feed.splice(at, stop - at, made, end_old, end)
+    true
+}
+
 fn list_of(rows: Vec<Row>, view: f32) -> ui.VList {
     let heights: Vec<i64> = [ui.engine.units(r.h) for r in rows]
     // Room above and below the first and last message.
     if heights.len() > 0 { heights[0] += ui.engine.units(8.0); heights[heights.len() - 1] += ui.engine.units(8.0) }
     let heads: Vec<bool> = [false for _ in rows]
-    ui.VList.from(rows.len(), 0, heights, heads, view, 60.0)
+    // Spare slots let new messages be added without making the list again.
+    ui.VList.from(rows.len() + rows.len() / 8 + 64, 0, heights, heads, view, 60.0)
 }
 
 fn total_h(rows: Vec<Row>) -> f32 {
     let h: f32 = if rows.len() > 0 { 16.0 } else { 0.0 }
     for r in rows { h += r.h }
     h
+}
+
+/// Puts `made` in place of rows `at..at + gone`, keeping what is being read where it is, just as
+/// `put` does. Rows below them belonged to message `end_old` on, which is `end` now.
+fn Feed.splice(mut f: Feed, at: u64, gone: u64, move made: Vec<Row>, end_old: u64, end: u64) {
+    let total = f.rows.len()
+    let added = made.len()
+    // The first row on screen that is still there, and how far into it the screen starts.
+    let key: u64 = 0
+    let key_at: Option<u64> = .None
+    let within: i64 = 0
+    if !f.stick {
+        let made_keys: Set<u64> = Set.new()
+        for r in made { let _ = made_keys.insert(r.key) }
+        for i in f.list.anchor.row..total {
+            let r = f.rows[i]
+            let found: Option<u64> = if i < at { .Some(i) } else if i >= at + gone { .Some(i + added - gone) }
+                else if made_keys.contains(r.key) { .Some(at + (made.find_index({ x => x.key == r.key }) ?? 0)) }
+                else if r.kind is .Message { .None }
+                else {
+                    // A date line can show up twice; any row with its key will do, found below.
+                    let k = r.key
+                    let elsewhere = for j in 0..total { if (j < at || j >= at + gone) && f.rows[j].key == k { break true } } else { false }
+                    if elsewhere { .Some(0) } else { .None }
+                }
+            if found is .Some(j) {
+                key = r.key
+                key_at = .Some(j)
+                within = f.list.offset() - f.list.rows.top(i)
+                break
+            }
+        }
+    }
+    if added == gone {
+        // As many rows as before: nothing below them moves.
+        let j = at
+        for r in move made { let _ = std.Vec.replace(mut f.rows, j, r) ?? Row { key: 0, kind: .New }; j += 1 }
+    } else {
+        let tail: Vec<Row> = []
+        while f.rows.len() > at + gone { tail.push(f.rows.pop() ?? Row { key: 0, kind: .New }) }
+        f.rows.truncate(at)
+        for r in move made { f.rows.push(r) }
+        while tail.len() > 0 {
+            let r = tail.pop() ?? Row { key: 0, kind: .New }
+            if r.kind is .Message { r.ix = r.ix + end - end_old }
+            f.rows.push(r)
+        }
+    }
+    // Only message rows are sure to be unique; for the rest, the first row with the key counts.
+    if key_at is .Some(j) { if !(f.rows[j].kind is .Message) || f.rows[j].key != key { key_at = f.rows.find_index({ r => r.key == key }) } }
+    // Heights in place when the row count stays or rows are added at the end; else anew.
+    let n = f.rows.len()
+    let pad = ui.engine.units(8.0)
+    let fits = added == gone || (added > gone && at + gone == total)
+    if fits {
+        for j in at..at + std.num.min(added, gone) { let _ = f.list.rows.set(j, ui.engine.units(f.rows[j].h)) }
+        if added > gone {
+            // The old last row loses the room below it.
+            if total > 0 { let _ = f.list.rows.set(total - 1, ui.engine.units(f.rows[total - 1].h)) }
+            for j in at + gone..at + added { if !f.list.push(f.rows[j].h, false) { fits = false; break } }
+        }
+    }
+    if fits {
+        if n > 0 {
+            let _ = f.list.rows.set(0, ui.engine.units(f.rows[0].h) + pad)
+            let _ = f.list.rows.set(n - 1, ui.engine.units(f.rows[n - 1].h) + pad + if n == 1 { pad } else { 0 })
+        }
+    } else {
+        f.list = list_of(f.rows, f.view)
+    }
+    if f.stick { let _ = f.list.scroll_to(f.list.rows.total()) }
+    else if key_at is .Some(j) { let _ = f.list.scroll_to(f.list.rows.top(j) + within) }
+    else { let _ = f.list.scroll_to(0) }
+}
+
+/// Notes what the rows were made from, for `App.patch_rows`.
+fn App.note_rows(mut a: App) {
+    a.feed.of = a.active.clone()
+    a.feed.since = a.new_since
+    a.feed.ids.clear()
+    a.feed.tss.clear()
+    a.feed.new_at = .None
+    let i = a.find(a.active) ?? return
+    for m in a.chans[i].messages { a.feed.ids.push(m.id.clone()); a.feed.tss.push(if m.is_sent() { m.ts } else { 1e300 }) }
+    for r in 0..a.feed.rows.len() { if a.feed.rows[r].kind is .New && r + 1 < a.feed.rows.len() { a.feed.new_at = .Some(a.feed.rows[r + 1].ix); break } }
 }
 
 /// Puts new rows in place without moving what is being read.
@@ -1261,10 +1493,14 @@ pub fn App.sync(mut a: App) {
     if v != a.feed.view { a.feed.view = v; a.dirty = true }
     let tv = a.thread_h()
     if tv != a.thread.view { a.thread.view = tv; a.dirty = true }
-    if !a.dirty || !a.fonts.ready() { return }
+    if (!a.dirty && a.touched.len() == 0) || !a.fonts.ready() { return }
+    if a.dirty || !a.patch_rows(w) {
+        let rows = a.make_rows(false, w, a.feed.rows.clone())
+        a.feed.put(rows)
+        a.note_rows()
+    }
     a.dirty = false
-    let rows = a.make_rows(false, w, a.feed.rows.clone())
-    a.feed.put(rows)
+    a.touched.clear()
     if a.right is .Thread(_) {
         let more = a.make_rows(true, RIGHT_W, a.thread.rows.clone())
         a.thread.put(more)

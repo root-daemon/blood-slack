@@ -1,0 +1,142 @@
+namespace slack
+
+// Rows made again only for the messages that changed must equal rows made from scratch.
+
+fn rnd(s: u64, n: u64) -> u64 { std_mix(std_mix(s, 0x51ed), 7) % n }
+
+/// What differs between the rows on screen and rows made from nothing; "" when they agree.
+fn rows_differ(mut a: App) -> str {
+    let w = a.stage_w()
+    a.relay = true
+    let want = a.make_rows(false, w, [])
+    a.relay = false
+    let got = a.feed.rows
+    if got.len() != want.len() { return "${got.len()} rows, want ${want.len()}" }
+    let pad = ui.engine.units(8.0)
+    for r in 0..got.len() {
+        let g = got[r]
+        let x = want[r]
+        if g.key != x.key || g.kind != x.kind || g.compact != x.compact || g.h != x.h || g.parts.len() != x.parts.len() { return "row $r differs" }
+        if g.kind is .Message && g.ix != x.ix { return "row $r points at message ${g.ix}, want ${x.ix}" }
+        for p in 0..g.parts.len() { if g.parts[p].h != x.parts[p].h { return "row $r part $p differs" } }
+        let lh = ui.engine.units(x.h) + (if r == 0 { pad } else { 0 }) + (if r + 1 == got.len() { pad } else { 0 })
+        if a.feed.list.rows.height(r) != lh { return "row $r is ${a.feed.list.rows.height(r)} high in the list, want $lh" }
+    }
+    if a.feed.list.len() != got.len() { return "list has ${a.feed.list.len()} rows, want ${got.len()}" }
+    ""
+}
+
+/// Makes every row again from the rows before the change, the way it was always done.
+fn scroll_differs(mut a: App, move before: Feed) -> str {
+    let f = before
+    a.relay = false
+    let rows = a.make_rows(false, a.stage_w(), f.rows.clone())
+    f.put(rows)
+    if f.list.offset() != a.feed.list.offset() { return "offset ${a.feed.list.offset()}, want ${f.list.offset()}" }
+    ""
+}
+
+fn some_id(a: App, s: u64) -> str {
+    let i = a.find("C1") ?? 0
+    let n = a.chans[i].messages.len()
+    if n == 0 { return "none" }
+    // Mostly near the end, where live changes happen.
+    let k = if rnd(s, 3) == 0 { rnd(s + 1, n) } else { n - 1 - rnd(s + 2, std.num.min(n, 5)) }
+    a.chans[i].messages[k].id.clone()
+}
+
+fn one_step(mut a: App, mut clock: u64, s: u64) -> u64 {
+    let i = a.find("C1") ?? 0
+    let op = rnd(s, 16)
+    one_op(mut a, mut clock, s, i, op)
+    op
+}
+
+fn one_op(mut a: App, mut clock: u64, s: u64, i: u64, op: u64) {
+    if op <= 2 {
+        let id = some_id(a, s + 7)
+        a.apply(.ReactionChanged { id: "C1", ts: id, kind: if rnd(s + 3, 2) == 0 { "eyes" } else { "tada" }, user: if rnd(s + 4, 2) == 0 { "U1" } else { "U2" }, added: rnd(s + 5, 3) != 0 })
+    } else if op <= 5 {
+        clock += 1 + rnd(s + 3, 900)
+        let user = if rnd(s + 4, 3) == 0 { "U3" } else { "U2" }
+        let m = msg("$clock.000100", clock.to_f64(), user, "new $clock ${if rnd(s + 5, 4) == 0 { "with a much longer line of text that wraps over more than one line in the feed" } else { "" }}")
+        m.date = if rnd(s + 6, 5) == 0 { "Day ${clock / 3000}" } else { "Today" }
+        a.apply(.Received { id: "C1", message: m })
+    } else if op == 6 {
+        // Mine: a grey copy first, then Slack confirms it, or it fails.
+        a.main.box.set("mine $clock")
+        a.submit(.Main)
+        clock += 1
+        if rnd(s + 3, 3) != 0 { a.apply(.Sent { id: "C1", temp_id: "pending-${a.temp}", message: msg("$clock.000100", clock.to_f64(), "U1", "mine") }) }
+        else { a.apply(.SendFailed { id: "C1", temp_id: "pending-${a.temp}", error: "no" }) }
+    } else if op == 7 {
+        let id = some_id(a, s + 3)
+        if let_find(a, i, id) is .Some(k) {
+            let m = a.chans[i].messages[k].clone()
+            a.apply(.Changed { id: "C1", message: Message { text: "edited ${rnd(s + 4, 100)} ${m.text}", edited: true, reactions: [], ..m } })
+        }
+    } else if op == 8 {
+        a.apply(.Deleted { id: "C1", ts: some_id(a, s + 3) })
+    } else if op == 9 {
+        let parent = some_id(a, s + 3)
+        if rnd(s + 4, 3) == 0 { a.open_thread(parent) }
+        clock += 1
+        a.apply(.Received { id: "C1", message: Message { parent_id: parent.clone(), ..msg("$clock.000100", clock.to_f64(), "U2", "reply") } })
+    } else if op == 10 {
+        a.update(.Scroll { thread: false, dy: if rnd(s + 3, 2) == 0 { -300.0 } else { 200.0 } })
+    } else if op == 11 {
+        a.w = if a.w == 1240.0 { 1000.0 } else { 1240.0 }
+    } else if op == 12 {
+        a.select("C2")
+        a.sync()
+        a.select("C1")
+    } else if op == 13 {
+        a.mark_unread(some_id(a, s + 3))
+    } else if op == 14 {
+        // Back online: the newest page comes again, some of it changed.
+        let n = a.chans[i].messages.len()
+        let page: Vec<Message> = []
+        for k in (if n > 20 { n - 20 } else { 0 })..n { if a.chans[i].messages[k].is_sent() { page.push(Message { reactions: [], ..a.chans[i].messages[k].clone() }) } }
+        clock += 5
+        page.push(msg("$clock.000100", clock.to_f64(), "U2", "missed while away"))
+        a.apply(.ChannelLoaded { id: "C1", messages: page, counted: false, unread: 0, mentions: 0, last_read: "", has_older: false })
+    } else {
+        a.apply(.Deleted { id: "C1", ts: "404.000100" })
+    }
+}
+
+fn let_find(a: App, i: u64, id: str) -> Option<u64> { a.chans[i].messages.find_index { m => m.id == id } }
+
+test "rows made again for changed messages equal rows made from scratch" {
+    let patched: u64 = 0
+    for seed in 0..12u64 {
+        let a = sample()
+        let clock: u64 = 100000
+        let s = seed * 1000 + 17
+        for step in 0..120u64 {
+            let before = a.feed.clone()
+            let burst = if rnd(s + step * 31, 6) == 0 { 2 + rnd(s + step * 37, 12) } else { 1 }
+            let ops = ""
+            let moved = false
+            for b in 0..burst {
+                let op = one_step(mut a, mut clock, s + step * 101 + b * 7919)
+                ops = "$ops $op"
+                // Scrolling or leaving the conversation leaves nothing to compare the scroll with.
+                if op == 10 || op == 12 { moved = true }
+            }
+            let was = a.dirty || a.stage_w() != a.laid_w
+            let short = !was && a.touched.len() > 0
+            a.sync()
+            if short && !moved { patched += 1 }
+            let d = rows_differ(mut a)
+            if d != "" { assert "seed $seed step $step ops$ops: $d" == "" }
+            // Where every row was made again anyway, the old way is all there is to compare with.
+            if short && !moved {
+                let e = scroll_differs(mut a, move before)
+                if e != "" { assert "seed $seed step $step ops$ops stick ${a.feed.stick}: $e" == "" }
+            }
+        }
+    }
+    // Most steps take the short way, or this test proves nothing about it.
+    assert patched > 500
+}

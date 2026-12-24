@@ -1,0 +1,225 @@
+namespace slack
+
+// Perf harness: run with `BLOOD_SLACK_PERF=1 blood test -k perf --release --show-output`.
+// Prints per-operation cost at a normal and a huge workspace. Without BLOOD_SLACK_PERF these
+// tests do nothing, so a plain `blood test` stays fast.
+
+fn perf_on() -> bool needs { std.sys.Env } { std.sys.Env.var("BLOOD_SLACK_PERF") is .Some(_) }
+
+fn pmsg(i: u64, user: str) -> Message {
+    let text = if i % 7 == 0 { "Hey @Jane Doe did you see https://example.com/some/long/path?q=$i :smile: *bold* and _italic_ `code` here" }
+        else if i % 11 == 0 { "A long one: ${"lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor ".repeat(6)} end $i" }
+        else { "message number $i with some text in it :thumbsup: and a bit more" }
+    let day = i / 50
+    let m = Message { id: "${100000 + i * 400}.000100", ts: (100000 + i * 400).to_f64(), channel_id: "C1", user_id: user.clone(), author: user.clone(), text, date: "Day $day", time: "9:00 AM" }
+    if i % 5 == 0 { m.reactions = [Reaction { kind: "eyes", count: 2, mine: false, users: ["U2", "U3"] }, Reaction { kind: "tada", count: 1, mine: false, users: ["U2"] }] }
+    m
+}
+
+fn big(n_msgs: u64, n_chans: u64, n_users: u64, n_emoji: u64) -> App {
+    let a = App { me: "U1", now: 1_800_000_000, focused: true, active: "C1", online: true }
+    a.space = Workspace { id: "T1", name: "Team", short_name: "T", domain: "team.slack.com" }
+    a.users.insert("U1", User { id: "U1", name: "Me", handle: "me", real_name: "Me" })
+    a.users.insert("U2", User { id: "U2", name: "Jane Doe", handle: "jane", real_name: "Jane Doe" })
+    for u in 3..n_users { a.users.insert("U$u", User { id: "U$u", name: "Person $u", handle: "person$u", real_name: "Person Number $u", title: "Engineer" }) }
+    let ms: Vec<Message> = []
+    for i in 0..n_msgs { ms.push(pmsg(i, if i % 2 == 0 { "U2" } else { "U1" })) }
+    let chans: Vec<Conversation> = []
+    // Put the active channel at the end so lookups by id see every channel.
+    for k in 0..n_chans { chans.push(Conversation { id: "X$k", name: "room-$k", kind: if k % 3 == 0 { .Dm } else { .Public }, members: ["U2"] }) }
+    chans.push(Conversation { id: "C1", name: "general", kind: .Public, loaded: true, messages: ms, last_read: "99999999.0" })
+    a.chans = chans
+    for e in 0..n_emoji { a.custom.insert("custom_emoji_$e", "https://emoji.example/$e.png") }
+    for _ in 0..SLOTS * 128 { a.fonts.ascii.push(8.0) }
+    a.sync()
+    a
+}
+
+fn ms_of(ns: u64, n: u64) -> str { "${(ns / n).to_f64() / 1000.0} us/op" }
+
+fn scroll_cost(label: str, mut a: App, steps: u64) needs { std.sys.Stdio } {
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let (x, y) = center(w, panes().child("stage").child("conversation").child("feed").child("wheel"))
+    // warm up
+    for k in 0..20u64 { w.input_with(mut a, .Wheel { x, y, dy: if (k / 10) % 2 == 0 { -40.0 } else { 40.0 } }, draw, on); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    let t0 = std.perf.now_ns()
+    for k in 0..steps {
+        w.input_with(mut a, .Wheel { x, y, dy: if (k / 50) % 2 == 0 { -40.0 } else { 40.0 } }, draw, on)
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    }
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF scroll step [$label]: ${ms_of(t1 - t0, steps)}")
+}
+
+fn frame_cost(label: str, mut a: App, steps: u64) needs { std.sys.Stdio } {
+    // A redraw with nothing changed in the app (hover, timer tick): just draw + step.
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let t0 = std.perf.now_ns()
+    for _ in 0..steps { a.frame += 1; let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF bare frame [$label]: ${ms_of(t1 - t0, steps)}")
+}
+
+fn react_cost(label: str, mut a: App, steps: u64) needs { std.sys.Stdio } {
+    // One reaction arrives live in the open channel: the app re-syncs rows.
+    let last = a.chans[a.find("C1") ?? 0].messages.len() - 1
+    let ts = a.chans[a.find("C1") ?? 0].messages[last].id.clone()
+    let t0 = std.perf.now_ns()
+    for k in 0..steps {
+        a.set_reaction("C1", ts, "fire", "U2", k % 2 == 0)
+        a.sync()
+    }
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF live reaction + sync [$label]: ${ms_of(t1 - t0, steps)}")
+}
+
+fn type_cost(label: str, mut a: App, steps: u64) needs { std.sys.Stdio } {
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    click(mut w, mut a, box_id(.Main))
+    let t0 = std.perf.now_ns()
+    for k in 0..steps {
+        if k % 40 == 39 { a.main.box.set("") }
+        w.input_with(mut a, .Commit { text: "a" }, draw, on)
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    }
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF keystroke + frame [$label]: ${ms_of(t1 - t0, steps)}")
+}
+
+fn mention_cost(label: str, a: App, steps: u64) needs { std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let n: u64 = 0
+    for _ in 0..steps { n += a.suggestions('@', "ja").len() }
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF @ja suggestions [$label]: ${ms_of(t1 - t0, steps)} ($n)")
+    let t2 = std.perf.now_ns()
+    for _ in 0..steps { n += a.emoji_matches("smi", 8).len() }
+    let t3 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF :smi emoji [$label]: ${ms_of(t3 - t2, steps)}")
+    let t4 = std.perf.now_ns()
+    for _ in 0..steps { n += a.suggestions('#', "ro").len() }
+    let t5 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF #ro channels [$label]: ${ms_of(t5 - t4, steps)}")
+}
+
+fn find_cost(label: str, a: App, steps: u64) needs { std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let n: u64 = 0
+    for _ in 0..steps { n += a.find(a.active) ?? 0 }
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF App.find(active) [$label]: ${ms_of(t1 - t0, steps)} ($n)")
+    let t2 = std.perf.now_ns()
+    for _ in 0..steps { n += side_items(a).len() }
+    let t3 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF side_items [$label]: ${ms_of(t3 - t2, steps)}")
+}
+
+test "perf normal" { provide { std.sys.Host } { if perf_on() { perf_normal() } } }
+fn perf_normal() needs { std.sys.Stdio } {
+    let a = big(200, 60, 200, 50)
+    scroll_cost("200 msgs, 60 chans", mut a, 300)
+    let b = big(200, 60, 200, 50)
+    frame_cost("200 msgs, 60 chans", mut b, 300)
+    react_cost("200 msgs", mut b, 100)
+    type_cost("200 msgs", mut b, 100)
+    mention_cost("200 users, 60 chans, 50 emoji", b, 100)
+    find_cost("60 chans", b, 1000)
+}
+
+test "perf huge" { provide { std.sys.Host } { if perf_on() { perf_huge() } } }
+fn perf_huge() needs { std.sys.Stdio } {
+    let a = big(10000, 5000, 20000, 3000)
+    scroll_cost("10k msgs, 5k chans", mut a, 300)
+    let b = big(10000, 5000, 20000, 3000)
+    frame_cost("10k msgs, 5k chans", mut b, 300)
+    react_cost("10k msgs", mut b, 20)
+    type_cost("10k msgs", mut b, 100)
+    mention_cost("20k users, 5k chans, 3k emoji", b, 20)
+    find_cost("5k chans", b, 1000)
+}
+
+fn sync_parts(label: str, mut a: App, steps: u64) needs { std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let n: u64 = 0
+    for _ in 0..steps { n += a.feed.rows.clone().len() }
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF   feed.rows.clone() [$label]: ${ms_of(t1 - t0, steps)}")
+    let t2 = std.perf.now_ns()
+    for _ in 0..steps { let r = a.make_rows(false, a.stage_w(), a.feed.rows.clone()); n += r.len(); a.feed.put(r) }
+    let t3 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF   clone+make_rows+put, all cached [$label]: ${ms_of(t3 - t2, steps)}")
+    let t4 = std.perf.now_ns()
+    for _ in 0..steps { a.relay = true; let r = a.make_rows(false, a.stage_w(), a.feed.rows.clone()); a.relay = false; n += r.len(); a.feed.put(r) }
+    let t5 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF   relayout every row (resize / new emoji / fonts) [$label]: ${ms_of(t5 - t4, steps)}")
+    let i = a.find("C1") ?? 0
+    let t6 = std.perf.now_ns()
+    for k in 0..a.chans[i].messages.len() { n = n ^ a.chans[i].messages[k].revision(false) }
+    let t7 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF   revision() all msgs [$label]: ${ms_of(t7 - t6, 1)}")
+    let b0 = std.perf.heap_bytes()
+    let copy = a.feed.rows.clone()
+    let b1 = std.perf.heap_bytes()
+    std.sys.Stdio.eprintln("PERF   feed rows heap [$label]: ${(b1 - b0) / 1024} KiB for ${copy.len()} rows")
+    let c0 = std.perf.heap_bytes()
+    let mcopy = a.chans[i].messages.clone()
+    let c1 = std.perf.heap_bytes()
+    std.sys.Stdio.eprintln("PERF   messages heap [$label]: ${(c1 - c0) / 1024} KiB for ${mcopy.len()} msgs")
+}
+
+test "perf sync" { provide { std.sys.Host } { if perf_on() { perf_sync() } } }
+fn perf_sync() needs { std.sys.Stdio } {
+    let a = big(200, 60, 200, 50)
+    sync_parts("200 msgs", mut a, 50)
+    let b = big(10000, 5000, 200, 50)
+    sync_parts("10k msgs", mut b, 5)
+}
+
+test "perf scroll split" { provide { std.sys.Host } { if perf_on() { perf_scroll_split() } } }
+fn perf_scroll_split() needs { std.sys.Stdio } {
+    let a = big(10000, 60, 200, 50)
+    scroll_cost("10k msgs, 60 chans", mut a, 300)
+    let b = big(200, 5000, 200, 50)
+    scroll_cost("200 msgs, 5k chans", mut b, 300)
+    let c = big(200, 60, 20000, 50)
+    scroll_cost("200 msgs, 60 chans, 20k users", mut c, 300)
+}
+
+fn score_lowered(query: str, name: str) -> Option<u32> {
+    if query == "" { return .Some(0) }
+    if name == query { return .Some(0) }
+    if name.starts_with(query) { return .Some(1) }
+    if !name.contains(query) { return .None }
+    if word_starts(name, query) { return .Some(2) }
+    .Some(3)
+}
+
+test "perf suggest split" { provide { std.sys.Host } { if perf_on() { perf_suggest_split() } } }
+fn perf_suggest_split() needs { std.sys.Stdio } {
+    let a = big(10, 10, 20000, 10)
+    let steps: u64 = 20
+    let n: u64 = 0
+    let t0 = std.perf.now_ns()
+    for _ in 0..steps { for u in a.users.values_view() { n += u.name.lower().len() + u.real_name.lower().len() + u.handle.lower().len() } }
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF   lower() x3 over 20k users: ${ms_of(t1 - t0, steps)}")
+    // Lowercased once, kept next to the users (an index built when the user list changes).
+    let low: Vec<(str, str, str)> = []
+    for u in a.users.values_view() { low.push((u.name.lower(), u.real_name.lower(), u.handle.lower())) }
+    let t2 = std.perf.now_ns()
+    for _ in 0..steps {
+        for l in low {
+            if score_lowered("ja", l.0) is .Some(s) { n += s.to_u64() }
+            else if score_lowered("ja", l.1) is .Some(s) { n += s.to_u64() }
+            else if score_lowered("ja", l.2) is .Some(s) { n += s.to_u64() }
+        }
+    }
+    let t3 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("PERF   pre-lowered scan 20k users for @ja: ${ms_of(t3 - t2, steps)} ($n)")
+}

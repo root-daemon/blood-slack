@@ -173,14 +173,14 @@ fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs 
         let _ = r.with_window(.Main) { mut sh => a.fonts.measure_ascii(sh) }
         if a.fonts.ready() { changed = true; a.dirty = true; save_fonts(h.folder, a.fonts) }
     }
-    let was_dirty = a.dirty
+    let was_dirty = a.dirty || a.touched.len() > 0
     a.sync()
     if a.fonts.missing.len() > 0 {
         let more = false
         let _ = r.with_window(.Main) { mut sh => more = a.fonts.measure_missing(sh) }
         if more { a.laid_w = 0.0; a.sync(); changed = true; save_fonts(h.folder, a.fonts) }
     }
-    if was_dirty && !a.dirty { changed = true }
+    if was_dirty && !a.dirty && a.touched.len() == 0 { changed = true }
     a.want_pictures()
     a.evict(mut dropped)
     if dropped.len() > 0 { let _ = r.with_window(.Main) { mut sh => for id in dropped { sh.release_image(id) } } }
