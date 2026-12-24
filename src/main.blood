@@ -1,0 +1,458 @@
+/// Starts the network threads and runs the window.
+namespace slack
+
+@derive(Copy, Eq)
+enum Win { Main }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, Bell, Mac, ui.WindowHost, ui.desktop.Host.Live } {
+        let fake = api_base() != API_BASE
+        let folder = "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/${if fake { "local.blood-slack.test" } else { "local.blood-slack" }}"
+        try {
+            provide { http.HostLookup.Cached(LOOKUP_NS), RootsOnce(folder), http.Client.Reactor(http.ClientReactorConfig { allow_http: fake, allow_private_ips: fake }) } { run(folder) }
+        } catch { std.sys.IoError { .. } => 1 }
+    }
+}
+
+/// Without this every request looks Slack's address up again.
+const LOOKUP_NS: u64 = 300_000_000_000
+
+fn run(folder: str) -> u8 needs { Net, Mac, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+    let base = api_base()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let service = if base == API_BASE { KEYCHAIN_SERVICE } else { "blood-slack-test" }
+    let asked = std.sys.Env.arg(0) ?? ""
+    if asked == "--login" { return login(service) }
+    if asked == "--logout" { return logout(service, folder) }
+    let dir = std.sync.Mutex.new(Dir {})
+    let jobs = std.sync.Channel.new<Cmd>(0)
+    let pictures = std.sync.Channel.new<Cmd>(0)
+    let slow = std.sync.Channel.new<Cmd>(0)
+    let updates = std.sync.Channel.new<Update>(0)
+    std.sys.Process.ignore_sigpipe()
+    let user_token = std.sys.Env.var("SLACK_USER_TOKEN") ?? ""
+    let app_token = std.sys.Env.var("SLACK_APP_TOKEN") ?? ""
+    scope {
+        let cache = "$home/Library/Caches/${if base == API_BASE { "local.blood-slack" } else { "local.blood-slack.test" }}"
+        let h = Hub { dir, jobs, pictures, slow, updates, base, user_token, app_token, folder: folder.clone(), cache, downloads: "$home/Downloads" }
+        let net = fork { network(h, service) }
+        let script = std.sys.Env.var("BLOOD_SLACK_DRIVE") ?? ""
+        let steps: Vec<str> = if h.base == API_BASE || script == "" { [] } else { (std.sys.Fs.read_text(script) ?? "").lines() }
+        window(h, Drive { steps })
+        // The network threads may be waiting on Slack; there is nothing left to wait for.
+        std.sys.Process.exit(0)
+        std.tasks.Task.join_ok(move net)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move pictures)
+    std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move updates)
+    let _ = std.sync.Mutex.into_inner(move dir)
+    0
+}
+
+/// Reads the tokens, which takes the Keychain a moment, then runs the network threads.
+fn network(o: Hub, service: str) needs { Net, std.tasks.Tasks, std.sys.Process } {
+    let h = Hub {
+        dir: o.dir, jobs: o.jobs, pictures: o.pictures, slow: o.slow, updates: o.updates, base: o.base.clone()
+        user_token: if o.user_token != "" { o.user_token.clone() } else { keychain_get(service, "user-token") }
+        app_token: if o.app_token != "" { o.app_token.clone() } else { keychain_get(service, "app-token") }
+        folder: o.folder.clone(), cache: o.cache.clone(), downloads: o.downloads.clone()
+        roots: tls.TrustStore.system() ?? tls.TrustStore.new()
+    }
+    scope {
+        let a = fork { connect(h) }
+        let b = fork { live(h) }
+        let c = fork { work(h, h.jobs) }
+        let d = fork { work(h, h.jobs) }
+        work(h, h.pictures)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move d)
+    }
+}
+
+fn window(h: Hub, move drive: Drive) needs { Net, Mac, std.sys.Stdio, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+    let a = App { prefs: load_prefs(h.folder), now: now_secs() }
+    a.zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+    a.w = a.prefs.w.to_f32()
+    a.h = a.prefs.h.to_f32()
+    a.fonts = load_fonts(h.folder)
+    if load_snapshot(h.folder) is .Some(s) { a.restore(s.clone()) }
+    let (w0, h0) = (a.w, a.h)
+    let (x0, y0) = (a.prefs.x, a.prefs.y)
+    let place: Option<ui.app.Point> = if a.prefs.display != "" && Mac.origin(mut x0, mut y0, a.prefs.h, a.prefs.display) == 1 { .Some(ui.app.Point { x: x0.to_f32(), y: y0.to_f32() }) } else { .None }
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.font(FACE_ITALIC, "/System/Library/Fonts/SFNSItalic.ttf", 0u8)
+    r.font(FACE_BOLD_ITALIC, "/System/Library/Fonts/SFNSItalic.ttf", 3u8)
+    let going = true
+    let driven = drive.steps.len() > 0
+    let off_screen = std.sys.Env.arg(0) == .Some("--headless-render")
+    let attached = false
+    // Something changed since the window was last drawn.
+    let stale = false
+    let ticked = a.now
+    while going {
+        going = r.next(
+            mut a,
+            { s, mut sh =>
+                sh.window_with(.Main, title_of(s), ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(w0, h0), initial_origin: place, min: .Some(ui.app.Size.new(760.0, 480.0)) } })
+                sh.on_close(.Close)
+                sh.on_quit(.Close)
+                sh.on_change { i => .Window(i) }
+                if s.toast != "" { sh.every("toast", std.time.seconds(1), .Minute) }
+            },
+            { _w, s, mut v => draw(s, mut v) },
+            { mut s, move m, mut cmds =>
+                s.now = now_secs()
+                // Any click moves the keyboard; give it back to the text box in use.
+                if m.takes_focus() { s.refocus = true }
+                // The Mac reports a clicked notification a moment after the app comes forward.
+                if m is .Window(i) && i.focused { cmds.after(std.time.millis(400), .Poke) }
+                s.update(move m)
+                if s.refocus { s.refocus = false; cmds.focus(box_id(s.focus)) }
+            },
+        )
+        if !attached && Mac.attach() == 1 { attached = true }
+        a.mac_events(mut r)
+        // Keeps the loop turning, about once a frame, while a test script runs.
+        if driven { Bell.wake(1) }
+        let acted = drive.step(mut a, std.sys.Clock.now() / 1_000_000)
+        for e in move std.mem.take(mut drive.events) { a.play(e, mut r) }
+        // Nothing wakes the off-screen test window, so it looks for news by itself.
+        if off_screen { sleep_ms(4) }
+        a.now = now_secs()
+        if a.now - ticked >= 60 {
+            ticked = a.now
+            let quiet = a.paused_until() > 0
+            a.update(.Minute)
+            if quiet != (a.paused_until() > 0) { stale = true }
+        }
+        if a.settle(h, mut r) || acted { stale = true }
+        // A covered window is only drawn once it shows again; the Mac wakes this loop then.
+        if stale && Mac.visible() == 1 {
+            stale = false
+            r.invalidate(.Main)
+            r.wake_now()
+        }
+    }
+}
+
+fn title_of(a: App) -> str {
+    if a.find(a.active) is .Some(i) { "${a.chans[i].name} (${if a.chans[i].kind.is_dm() { "DM" } else { "Channel" }}) - ${a.space.name}" } else { a.space.name.clone() }
+}
+
+/// Everything between two frames: takes network updates in, hands work out, keeps rows and
+/// pictures current. True when the window has to be drawn again.
+fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs { Net, Mac, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+    let changed = false
+    let dropped: Vec<ui.ImageId> = []
+    loop {
+        match h.updates.try_recv() {
+            .Ok(u) => {
+                if a.is_news(u) { changed = true }
+                match move u {
+                    .Image { url, w, h: ph, rgba } => {
+                        let pic = Pic { asked: true, failed: w == 0, seen: a.frame }
+                        if w > 0 {
+                            let _ = r.with_window(.Main) { mut sh => pic.image = sh.upload_image(rgba, w.to_u64(), ph.to_u64()) }
+                            pic.bytes = w.to_u64() * ph.to_u64() * 4
+                        }
+                        a.pics.insert(url, pic)
+                    }
+                    other => a.apply(other)
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    if changed { a.update_badge() }
+    if !a.fonts.ready() {
+        let _ = r.with_window(.Main) { mut sh => a.fonts.measure_ascii(sh) }
+        if a.fonts.ready() { changed = true; a.dirty = true; save_fonts(h.folder, a.fonts) }
+    }
+    let was_dirty = a.dirty
+    a.sync()
+    if a.fonts.missing.len() > 0 {
+        let more = false
+        let _ = r.with_window(.Main) { mut sh => more = a.fonts.measure_missing(sh) }
+        if more { a.laid_w = 0.0; a.sync(); changed = true; save_fonts(h.folder, a.fonts) }
+    }
+    if was_dirty && !a.dirty { changed = true }
+    a.want_pictures()
+    a.evict(mut dropped)
+    if dropped.len() > 0 { let _ = r.with_window(.Main) { mut sh => for id in dropped { sh.release_image(id) } } }
+    for c in move std.mem.take(mut a.out) { h.send(c) }
+    for f in move std.mem.take(mut a.fx) { a.perform(h, f, mut r) }
+    changed
+}
+
+fn App.perform(mut a: App, h: Hub, move f: Fx, mut r: ui.app.Runner<Win, Msg>) needs { Net, Mac, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+    match move f {
+        .Open(url) => {
+            if url == NOTIFICATION_SETTINGS {
+                let cmd = std.sys.Command { program: "/usr/bin/open", args: [url], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 10_000_000_000 }
+                try { let _ = std.sys.Process.run(cmd)? } catch { _ => {} }
+            } else { ui.desktop.open_url(url) ?? () }
+        }
+        .Reveal(path) => ui.desktop.reveal_file(path) ?? ()
+        .Copy(text) => { let _ = r.with_window(.Main) { mut sh => let _ = sh.clipboard_write(text) } }
+        .Paste(pane) => a.paste(pane, mut r)
+        .Notify { id, title, body } => ui.desktop.notify(ui.desktop.Notification { title, body, identifier: .Some(id) }) ?? ()
+        .Dismiss(ids) => { for id in ids { ui.desktop.dismiss_notification(id) ?? () } }
+        .Huddle(url) => {
+            let browser = Mac.huddle_browser()
+            if browser == 0 { ui.desktop.open_url(url) ?? () }
+            else {
+                let cmd = std.sys.Command { program: "/usr/bin/open", args: ["-b", if browser == 1 { "com.google.Chrome" } else { "org.mozilla.firefox" }, url], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 10_000_000_000 }
+                try { let _ = std.sys.Process.run(cmd)? } catch { _ => {} }
+            }
+        }
+        .Badge(text) => ui.desktop.set_dock_badge(if text == "" { .None } else { .Some(text) }) ?? ()
+        .PickFiles(pane) => {
+            let files = ui.desktop.open_files(ui.desktop.OpenFileOptions {}) ?? .None
+            if move files is .Some(list) { for p in move list { if pane == .Reply { a.reply.uploads.push(.Path(p)) } else { a.main.uploads.push(.Path(p)) } } }
+            r.invalidate(.Main)
+        }
+        .SavePrefs => {
+            let (x, y, w, tall) = (a.prefs.x, a.prefs.y, a.prefs.w, a.prefs.h)
+            let id: [u8; 64] = [0u8; 64]
+            let n = Mac.frame(mut x, mut y, mut w, mut tall, mut id)
+            if n > 0 {
+                a.prefs.x = x
+                a.prefs.y = y
+                a.prefs.w = w
+                a.prefs.h = tall
+                a.prefs.display = std.text.from_utf8_lossy(id[0..n.to_u64()])
+            }
+            save_prefs(h.folder, a.prefs)
+        }
+        .SaveSnapshot => { if a.me != "" { save_snapshot(h.folder, a.snapshot()) } }
+        .Quit => r.request_quit()
+    }
+}
+
+/// Files, then a picture, then text, whichever the clipboard has.
+fn App.paste(mut a: App, pane: Pane, mut r: ui.app.Runner<Win, Msg>) needs { ui.WindowHost, ui.desktop.Host } {
+    if pane != .Field {
+        let ups: Vec<Upload> = []
+        for p in ui.desktop.clipboard_read_files() ?? [] { ups.push(.Path(p.clone())) }
+        let text: Option<str> = .None
+        let _ = r.with_window(.Main) { mut sh => text = sh.clipboard_read() }
+        if ups.len() == 0 && text is .None {
+            let png = ui.desktop.clipboard_read_png() ?? .None
+            if move png is .Some(data) { ups.push(.Bytes { name: "image-${a.now}.png", data }) }
+        }
+        if ups.len() > 0 {
+            if pane == .Reply { a.reply.uploads.append_move(ups) } else { a.main.uploads.append_move(ups) }
+            r.invalidate(.Main)
+            return
+        }
+    }
+    let text: Option<str> = .None
+    let _ = r.with_window(.Main) { mut sh => text = sh.clipboard_read() }
+    if text is .Some(s) {
+        a.with_box(pane) { mut b => b.insert(s) }
+        a.suggest(pane)
+        r.invalidate(.Main)
+        r.wake_now()
+    }
+}
+
+// -- Pictures ---------------------------------------------------------------------------------
+
+const PICTURE_LIMIT: u64 = 48_000_000
+
+fn App.want(mut a: App, url: str, px: u32) {
+    if url == "" { return }
+    if a.pics.index_of_str_opt(url) is .Some(i) {
+        let frame = a.frame
+        a.pics.with_value_mut(i) { mut p => p.seen = frame }
+        return
+    }
+    a.pics.insert(url.clone(), Pic { asked: true, seen: a.frame })
+    a.out.push(.FetchImage { url: url.clone(), max_px: px })
+}
+
+fn App.want_face(mut a: App, id: str) {
+    let url = if a.users.get_view_str(id) is .Some(u) { u.avatar.clone() } else { "" }
+    a.want(url, 72)
+}
+
+fn App.want_emoji(mut a: App, shown: str) {
+    if shown.starts_with(":") { let url = a.custom.get_cloned_str(shown.trim_matches(":")) ?? ""; a.want(url, 64) }
+}
+
+/// Asks for the pictures the next frame shows and does not have yet.
+fn App.want_pictures(mut a: App) {
+    a.frame += 1
+    let icon = a.space.icon.clone()
+    a.want(icon, 88)
+    let me = a.me.clone()
+    a.want_face(me)
+    let peers: Vec<str> = []
+    if a.dm_tab { for i in a.dms() { if peers.len() < 80 { peers.push(a.chans[i].peer(a.me)) } } }
+    else {
+        let (s, _, d) = a.groups()
+        for i in s { peers.push(a.chans[i].peer(a.me)) }
+        for i in d { peers.push(a.chans[i].peer(a.me)) }
+    }
+    if a.popup is .Switcher { for j in a.jumps() { if j.0 == 2 { peers.push(j.1.clone()) } } }
+    if a.popup is .NewMessage { peers.append_move(a.people()) }
+    for s in a.main.items { peers.push(s.user_id.clone()) }
+    for s in a.reply.items { peers.push(s.user_id.clone()) }
+    for h in a.hits { peers.push(h.message.user_id.clone()) }
+    for h in a.pins { peers.push(h.message.user_id.clone()) }
+    if a.right == .Details(.Members) { for id in a.members.get_cloned_str(a.active) ?? [] { if peers.len() < 200 { peers.push(id.clone()) } } }
+    if a.find(a.active) is .Some(i) { for id in a.chans[i].members { if peers.len() < 200 { peers.push(id.clone()) } } }
+    for p in peers { a.want_face(p) }
+    if a.right is .Profile(id) {
+        let url = if a.users.get_view_str(id) is .Some(u) { u.avatar_large.clone() } else { "" }
+        a.want(url, 512)
+    }
+    if a.popup is .Viewer { file } { let url = file.full.url.clone(); a.want(url, 1600) }
+    if a.popup is .Emoji { .. } { for k in 0..std.num.min(a.emoji_items.len(), 200) { let e = emoji_for(a.emoji_items[k]); a.want_emoji(e) } }
+    let i = a.find(a.active) ?? return
+    if a.screen is .Channel { a.want_rows(a.feed.list.shown(), i, false) }
+    if a.right is .Thread(_) { a.want_rows(a.thread.list.shown(), i, true) }
+}
+
+fn App.want_rows(mut a: App, at: ui.ListAt, i: u64, thread: bool) {
+    for r in at.first..at.end {
+        let n = if thread { a.thread.rows.len() } else { a.feed.rows.len() }
+        if r >= n { break }
+        let (kind, ix) = if thread { (a.thread.rows[r].kind is .Message, a.thread.rows[r].ix) } else { (a.feed.rows[r].kind is .Message, a.feed.rows[r].ix) }
+        let count = if thread { a.replies.len() } else { a.chans[i].messages.len() }
+        if !kind || ix >= count { continue }
+        let m = if thread { a.replies[ix].clone() } else { a.chans[i].messages[ix].clone() }
+        if m.icon != "" { a.want(m.icon, 72) } else { a.want_face(m.user_id) }
+        for u in m.reply_users { a.want_face(u) }
+        for f in m.files { if f.thumb.ok() { a.want(f.thumb.url, 720) } }
+        for x in m.attachments { if x.image.ok() { a.want(x.image.url, 720) } }
+        for x in m.reactions { let e = emoji_for(x.kind); a.want_emoji(e) }
+        if a.custom.len() > 0 && m.text.contains(":") {
+            for b in parse_rich(m.text, a.custom) {
+                match b {
+                    .Text(s) | .Quote(s) => { for x in s { if x.emoji != "" { a.want_emoji(":${x.emoji}:") } } }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Drops the pictures that have been off screen longest once they take too much memory.
+fn App.evict(mut a: App, mut dropped: Vec<ui.ImageId>) {
+    let total: u64 = 0
+    for p in a.pics.values_view() { total += p.bytes }
+    while total > PICTURE_LIMIT {
+        let oldest: Option<u64> = .None
+        let seen = a.frame
+        let k: u64 = 0
+        for p in a.pics.values_view() {
+            if p.bytes > 0 && p.seen < seen { seen = p.seen; oldest = .Some(k) }
+            k += 1
+        }
+        let at = oldest ?? return
+        let url = a.pics.keys_view()[at].clone()
+        if a.pics.remove(url) is .Some(p) { total -= p.bytes; dropped.push(p.image) }
+    }
+}
+
+// -- The Mac ----------------------------------------------------------------------------------
+
+/// Right clicks, dropped files and clicked notifications.
+fn App.mac_events(mut a: App, mut r: ui.app.Runner<Win, Msg>) needs { Mac, ui.WindowHost, ui.desktop.Host } {
+    let buf: Vec<u8> = Vec.filled(16_384, 0u8)
+    loop {
+        let (x, y, n) = (0.0f64, 0.0f64, 0u64)
+        let kind = Mac.next(mut x, mut y, mut buf, mut n)
+        if kind == 0 { break }
+        if kind == 1 {
+            // Back into Blood's own queue as a right button press, so it lands on whatever is there.
+            let _ = r.with_window(.Main) { mut sh =>
+                let (px, py) = ((x * 16.0).to_i32(), (y * 16.0).to_i32())
+                let _ = sh.post_event(ui.engine.EV_MOVE, 0, px, py)
+                let _ = sh.post_event(ui.engine.EV_DOWN, 1 << ui.engine.BUTTON_SHIFT, px, py)
+                // Released outside the window, or it would count as a click beside the new menu.
+                let _ = sh.post_event(ui.engine.EV_UP, 1 << ui.engine.BUTTON_SHIFT, -1600, -1600)
+            }
+        } else {
+            if kind == 2 { a.update(.Dropped { files: std.text.from_utf8_lossy(buf[0..n]).lines(), x: x.to_f32() }) }
+            else { a.update(.Dragging(kind == 3)) }
+            r.invalidate(.Main)
+            r.wake_now()
+        }
+    }
+    a.denied = Mac.denied() == 1
+    let clicked = ui.desktop.poll_notification_click() ?? .None
+    if clicked is .Some(id) {
+        Mac.activate()
+        a.update(.Notified(id))
+        r.invalidate(.Main)
+        r.wake_now()
+    }
+}
+
+/// Test input, sent the way the Mac would send it.
+fn App.play(a: App, e: str, mut r: ui.app.Runner<Win, Msg>) needs { Mac, ui.WindowHost, std.sys.Stdio } {
+    let p = e.split(" ")
+    let n: Vec<i32> = [(std.text.parse_i64(p[i]) ?? 0).to_i32() * 16 for i in 1..std.num.min(p.len(), 5)]
+    if p[0] == "dump" {
+        let ups = [match u { .Path(x) => x.clone(), .Bytes { name, .. } => name.clone() } for u in a.main.uploads]
+        let menu = if a.popup is .MessageMenu { .. } { "message" } else if a.popup is .ChannelMenu { id } { id.clone() } else { "none" }
+        std.sys.Stdio.eprintln("DUMP active=${a.active} stick=${a.feed.stick} offset=${ui.engine.points(a.feed.list.offset())} menu=$menu at=${a.menu_x},${a.menu_y} uploads=${std.text.join(ups, ",")} box=${a.main.box.text} selected=${a.selected()}")
+        return
+    }
+    if p[0] == "right" { Mac.test_right((n[0] / 16).to_f64(), (n[1] / 16).to_f64()); return }
+    if p[0] == "drop" { Mac.test_drop((n[0] / 16).to_f64(), (n[1] / 16).to_f64(), p[3]); return }
+    let _ = r.with_window(.Main) { mut sh =>
+        let _ = sh.post_event(ui.engine.EV_MOVE, 0, n[0], n[1])
+        if p[0] == "wheel" { let _ = sh.post_event(ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, 0, 0 - n[2]) }
+        if p[0] == "click" || p[0] == "drag" { let _ = sh.post_event(ui.engine.EV_DOWN, 0, n[0], n[1]) }
+        if p[0] == "click" { let _ = sh.post_event(ui.engine.EV_UP, 0, n[0], n[1]) }
+        if p[0] == "drag" {
+            for i in 1..5i32 { let _ = sh.post_event(ui.engine.EV_MOVE, 0, n[0] + n[2] * i / 4, n[1] + n[3] * i / 4) }
+            let _ = sh.post_event(ui.engine.EV_UP, 0, n[0] + n[2], n[1] + n[3])
+        }
+    }
+}
+
+// -- Signing in -------------------------------------------------------------------------------
+
+/// The token starting with `prefix` in free-form input, or "".
+pub fn token_in(text: str, prefix: str) -> str {
+    let at = text.find(prefix) ?? return ""
+    let end = text.skip_bytes(at, { c => std.text.is_ascii_alnum(c) || c == '-' })
+    if end - at > prefix.len() + 8 { text[at..end].clone() } else { "" }
+}
+
+fn login(service: str) -> u8 needs { Mac, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Paste the xoxp- and xapp- tokens, one per line (input is hidden), then press Ctrl+D:")
+    Mac.echo(0)
+    let typed = std.sys.Stdio.read_all_bytes(65_536) ?? std.bytes.Bytes.new()
+    Mac.echo(1)
+    let text = std.text.from_utf8_lossy(typed)
+    let (user, app) = (token_in(text, "xoxp-"), token_in(text, "xapp-"))
+    if user == "" || app == "" {
+        std.sys.Stdio.eprintln("Login failed: missing the ${if user == "" { "user token (xoxp-...)" } else { "app token (xapp-...)" }}")
+        return 1
+    }
+    let _ = Mac.keychain("add-generic-password -U -s $service -a user-token -w $user\n")
+    let _ = Mac.keychain("add-generic-password -U -s $service -a app-token -w $app\n")
+    if keychain_get(service, "user-token") != user || keychain_get(service, "app-token") != app {
+        std.sys.Stdio.eprintln("Login failed: the Keychain did not store the tokens")
+        return 1
+    }
+    std.sys.Stdio.eprintln("Saved to the macOS Keychain.")
+    0
+}
+
+fn logout(service: str, folder: str) -> u8 needs { Mac, std.sys.Fs, std.sys.Stdio } {
+    for account in ["user-token", "app-token"] { let _ = Mac.keychain("delete-generic-password -s $service -a $account\n") }
+    forget_saved(folder)
+    std.sys.Stdio.eprintln("Removed the Slack tokens from the Keychain and the saved workspace.")
+    0
+}

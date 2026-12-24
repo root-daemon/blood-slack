@@ -1,0 +1,65 @@
+/// Scripted input for tests. Only runs against a fake server (see `main.blood`).
+namespace slack
+
+/// One step per line: `wait MS`, `open ID`, `scroll PX`, `type TEXT`, `key [cmd+shift+opt+]NAME`,
+/// `wheel X Y DY`, `move X Y`, `click X Y`, `drag X Y DX DY`, `right X Y`, `drop X Y PATH` (these go
+/// through the window's own event queue), `dump`, `pop NAME`, `thread N` / `menu N` (the Nth message from the end), `msg NAME`, `quit`.
+pub struct Drive { steps: Vec<str> = [], at: u64 = 0, due: u64 = 0, events: Vec<str> = [] }
+
+fn key_named(s: str) -> ui.KeyIn {
+    if s == "enter" { .Enter } else if s == "escape" { .Escape } else if s == "tab" { .Tab } else if s == "up" { .Up } else if s == "down" { .Down }
+    else if s == "left" { .Left } else if s == "right" { .Right } else if s == "backspace" { .Backspace }
+    else { .Char { ch: s.byte(0).to_u32() } }
+}
+
+fn App.nth(a: App, back: u64) -> str {
+    let i = a.find(a.active) ?? return ""
+    let n = a.chans[i].messages.len()
+    if n > back { a.chans[i].messages[n - 1 - back].id.clone() } else { "" }
+}
+
+/// Runs the steps that are due. True when something happened.
+pub fn Drive.step(mut d: Drive, mut a: App, now_ms: u64) -> bool {
+    let did = false
+    while d.at < d.steps.len() && now_ms >= d.due {
+        let s = d.steps[d.at].clone()
+        d.at += 1
+        // Steps that go through the event queue are drawn the way real input is.
+        if !" wait wheel move click drag right drop dump ".contains(" ${s[0..s.find(" ") ?? s.len()]} ") { did = true }
+        let cut = s.find(" ") ?? s.len()
+        let name = s[0..cut].clone()
+        let rest = if cut < s.len() { s[cut + 1..s.len()].clone() } else { "" }
+        let n = std.text.parse_u64(rest) ?? 0
+        if name == "wait" { d.due = now_ms + n; return did }
+        else if name == "open" { a.update(.Open(rest)) }
+        else if name == "scroll" { a.update(.Scroll { thread: false, dy: (std.text.parse_i64(rest) ?? 0).to_f32() }) }
+        else if name == "type" { a.update(.Type { pane: a.focus, text: rest }) }
+        else if name == "key" {
+            let parts = rest.split("+")
+            let mods = ui.Mods { cmd: rest.contains("cmd+"), shift: rest.contains("shift+"), opt: rest.contains("opt+") }
+            a.update(.Key { pane: a.focus, key: key_named(parts[parts.len() - 1]), mods })
+        } else if name == "thread" { a.update(.Thread(a.nth(n))) }
+        else if name == "menu" { a.update(.Pop(.MessageMenu { ts: a.nth(n), thread: false })) }
+        else if name == "react" { a.update(.React { ts: a.nth(n), name: "tada" }) }
+        else if name == "profile" { a.update(.Profile(rest)) }
+        else if name == "pop" {
+            a.update(.Pop(
+                if rest == "switcher" { .Switcher } else if rest == "emoji" { .Emoji { ts: "" } } else if rest == "me" { .Me } else if rest == "space" { .Space }
+                else if rest == "status" { .Status } else if rest == "new" { .NewMessage } else if rest == "channel" { .NewChannel } else if rest == "topic" { .Topic }
+                else if rest == "schedule" { .Schedule } else if rest == "leave" { .ConfirmLeave { id: a.active.clone() } } else { .Shortcuts }
+            ))
+        } else if name == "msg" {
+            a.update(
+                if rest == "dms" { .ShowDms } else if rest == "home" { .ShowHome } else if rest == "later" { .Hits(.Later) } else if rest == "threads" { .Hits(.Threads) }
+                else if rest == "mentions" { .Hits(.Mentions) } else if rest == "files" { .Show(.Files) } else if rest == "browse" { .Show(.Browse) }
+                else if rest == "scheduled" { .Show(.Scheduled) } else if rest == "members" { .Details(.Members) } else if rest == "about" { .Details(.About) }
+                else if rest == "pins" { .Details(.Pins) } else if rest == "tabfiles" { .Details(.Files) } else if rest == "theme" { .Theme }
+                else if rest == "latest" { .Latest } else if rest == "back" { .Back } else { .ClosePopup }
+            )
+        } else if name == "view" { let f = a.files; if f.len() > 0 { a.update(.File(f[0].clone())) } }
+        else if name == "notified" { a.update(.Notified("${a.active}|${a.nth(n)}|")) }
+        else if " wheel move click drag right drop dump ".contains(" $name ") { d.events.push(s) }
+        else if name == "quit" { a.fx.push(.Quit) }
+    }
+    did
+}
