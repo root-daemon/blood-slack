@@ -11,6 +11,8 @@ pub struct Dir {
     groups: Map<str, Group> = Map.new()
     /// Every conversation already handed to the UI, including DMs.
     known: Set<str> = Set.new()
+    /// People some thread is looking up right now, so no other thread asks for them too.
+    asking: Set<str> = Set.new()
 }
 
 pub fn Dir.user_name(d: Dir, id: view str) -> str {

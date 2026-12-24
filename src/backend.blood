@@ -9,6 +9,12 @@ const BACKFILL_BURST: u64 = 20
 const BACKFILL_SPACING_MS: i64 = 1300
 const BACKFILL_GROUP: u64 = 4
 const SOCKET_IDLE_MS: u64 = 20_000
+/// Most people looked up for one page of messages.
+const LOOKUPS_PER_PAGE: u64 = 20
+/// `users.info` calls in flight at once.
+const LOOKUPS_AT_ONCE: u64 = 8
+/// How long to wait for people another thread is already looking up.
+const LOOKUP_WAIT_MS: i64 = 10_000
 
 /// Everything the network threads use.
 pub bundle Net = { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Bell }
@@ -248,28 +254,121 @@ fn note_missing(d: Dir, m: std.json.Value, mut missing: Set<str>) {
     }
 }
 
-/// Looks up people missing from `users.list`, such as Slack Connect guests.
-fn Hub.learn(h: Hub, raw: std.json.Value) needs { Net } {
+/// People some messages name who are missing from `users.list`, such as Slack Connect guests.
+/// `ask` are this thread's to look up; `wait` another thread is already looking up.
+struct Strangers { ask: Vec<str> = [], wait: Vec<str> = [] }
+
+/// Who `raw` (one message or a list) names that the directory lacks, at most LOOKUPS_PER_PAGE.
+/// The ones nobody is looking up yet are claimed into `s.ask`.
+fn Dir.strangers(mut d: Dir, raw: std.json.Value, mut s: Strangers) -> Vec<str> {
     let missing: Set<str> = Set.new()
-    h.dir.with { mut d =>
-        if raw.is_array() {
-            for i in 0..raw.len() { if raw.at_view(i) is .Some(m) { note_missing(d, m, mut missing) } }
-        } else { note_missing(d, raw, mut missing) }
-    }
-    let learned: Vec<User> = []
-    let n: u64 = 0
+    if raw.is_array() {
+        for i in 0..raw.len() { if raw.at_view(i) is .Some(m) { note_missing(d, m, mut missing) } }
+    } else { note_missing(d, raw, mut missing) }
+    let ids: Vec<str> = []
     for id in missing.items() {
-        if n == 20 { break }
-        n += 1
-        let v = h.get("users.info", [("user", id.clone())]) ?? std.json.Value.Null
-        h.dir.with { mut d =>
-            let ok = if v.get_view("user") is .Some(u) { d.add_user(u) != "" } else { false }
-            // Remember failures too, otherwise every message retries the lookup.
-            if !ok { d.users.insert(id.clone(), User { id: id.clone(), name: "Unknown", initials: "?", avatar_color: avatar_color(id) }) }
-            if d.users.get_view_str(id) is .Some(u) { learned.push(u.to_owned()) }
+        if ids.len() == LOOKUPS_PER_PAGE { break }
+        ids.push(id.clone())
+        if s.ask.contains(id) || s.wait.contains(id) { continue }
+        if d.asking.insert(id.clone()) { s.ask.push(id.clone()) } else { s.wait.push(id.clone()) }
+    }
+    ids
+}
+
+/// Looks people up a few at a time, side by side, then waits for the ones others are looking up.
+fn Hub.look_up(h: Hub, mut lane: Lane, s: Strangers) needs { Net } {
+    let learned: Vec<User> = []
+    let at: u64 = 0
+    while at < s.ask.len() {
+        let ids = s.ask[at..std.num.min(at + LOOKUPS_AT_ONCE, s.ask.len())].to_vec()
+        at += ids.len()
+        // One alone goes over the shared connections rather than a lane of its own.
+        let got = if ids.len() == 1 { Answers { asks: [], bodies: [] } } else { h.get_all(mut lane, [Ask { method: "users.info", params: [("user", id.clone())] } for id in ids]) }
+        for i in 0..ids.len() {
+            let id = ids[i]
+            let v: Option<std.json.Value> = .Some(std.json.Value.Null)
+            try {
+                v = .Some(if ids.len() == 1 { h.get("users.info", [("user", id.clone())])? } else { h.answer(mut got, i)? })
+            } catch { e => { if e is .Net { .. } { v = .None } } }
+            let got_user = h.dir.with { mut d => d.record(id, v) }
+            if move got_user is .Some(u) { learned.push(u) }
         }
     }
     if learned.len() > 0 { h.emit(.Users(learned)) }
+    let waited: i64 = 0
+    while waited < LOOKUP_WAIT_MS && s.wait.len() > 0 && (h.dir.with { d => s.wait.any({ id => d.asking.contains_str(id) }) }) {
+        sleep_ms(20)
+        waited += 20
+    }
+}
+
+/// Takes in the answer to one lookup: Slack's, or .None when Slack could not be reached.
+fn Dir.record(mut d: Dir, id: str, v: Option<std.json.Value>) -> Option<User> {
+    let _ = d.asking.remove(id)
+    // No connection says nothing about the person, so they are asked for again next time.
+    let .Some(answer) = v else { return .None }
+    let ok = if answer.get_view("user") is .Some(u) { d.add_user(u) != "" } else { false }
+    // Remember failures too, otherwise every message retries the lookup.
+    if !ok { d.users.insert(id.clone(), User { id: id.clone(), name: "Unknown", initials: "?", avatar_color: avatar_color(id) }) }
+    if d.users.get_view_str(id) is .Some(u) { .Some(u.to_owned()) } else { .None }
+}
+
+/// Looks up people missing from `users.list` before `raw` is shown.
+fn Hub.learn(h: Hub, raw: std.json.Value) needs { Net } {
+    let s = Strangers {}
+    h.dir.with { mut d => let _ = d.strangers(raw, mut s) }
+    if s.ask.len() == 0 && s.wait.len() == 0 { return }
+    let lane = Lane {}
+    h.look_up(mut lane, s)
+    close_lane(move lane)
+}
+
+/// A page of messages shown before everyone in it was known: their ids, and each message naming
+/// one of them with its text as shown.
+struct Unnamed { channel: str, raw: std.json.Value, ids: Vec<str>, was: Vec<(str, str)> }
+
+/// Messages from `raw[key]`, noting in the same look who is missing, so nobody arrives unseen in
+/// between. Adds a page to `later` when some names have to wait for a lookup.
+fn Hub.parse_noting(h: Hub, raw: std.json.Value, key: str, id: str, mut s: Strangers, mut later: Vec<Unnamed>) -> Vec<Message> needs { std.sys.Clock } {
+    let .Some(list) = raw.get_view(key) else { return [] }
+    h.dir.with { mut d => d.page(list, id, mut s, mut later) }
+}
+
+fn Dir.page(mut d: Dir, list: std.json.Value, id: str, mut s: Strangers, mut later: Vec<Unnamed>) -> Vec<Message> needs { std.sys.Clock } {
+    let out: Vec<Message> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(m) { if d.message(m, id) is .Some(x) { out.push(x.clone()) } }
+    }
+    let ids = d.strangers(list, mut s)
+    sort_messages(mut out)
+    if ids.len() > 0 {
+        let was = [(m.id.clone(), m.text.clone()) for m in out if ids.any({ p => m.user_id == p || m.text.contains("(slack-user:$p)") })]
+        later.push(Unnamed { channel: id.clone(), raw: list.clone(), ids, was })
+    }
+    out
+}
+
+/// Looks up everyone these pages are missing, all together, then names them on screen.
+fn Hub.name_later(h: Hub, mut lane: Lane, s: Strangers, later: Vec<Unnamed>) needs { Net } {
+    if later.len() == 0 { return }
+    h.look_up(mut lane, s)
+    for p in later {
+        let named = h.dir.with { d => d.named(p) }
+        if named is .Named { messages, .. } { if messages.len() == 0 { continue } }
+        h.emit(named)
+    }
+}
+
+/// The messages of `p` that name someone, as they read now.
+fn Dir.named(d: Dir, p: Unnamed) -> Update needs { std.sys.Clock } {
+    let messages: Vec<Message> = []
+    let was: Vec<str> = []
+    for i in 0..p.raw.len() {
+        let .Some(m) = p.raw.at_view(i) else { break }
+        let .Some(x) = d.message(m, p.channel) else { continue }
+        for w in p.was { if w.0 == x.id { messages.push(x.clone()); was.push(w.1.clone()) } }
+    }
+    .Named { id: p.channel.clone(), messages, was }
 }
 
 fn Hub.learn_in(h: Hub, v: std.json.Value, key: str) needs { Net } { if v.get_view(key) is .Some(list) { h.learn(list) } }
@@ -277,9 +376,14 @@ fn Hub.learn_in(h: Hub, v: std.json.Value, key: str) needs { Net } { if v.get_vi
 /// Opens a conversation: its newest messages, without unread counts.
 fn Hub.load_channel(h: Hub, id: str) needs { Net } fails { ApiError } {
     let history = h.get("conversations.history", [("channel", id.clone()), ("limit", HISTORY_LIMIT)])?
-    h.learn_in(history, "messages")
-    let messages = h.parse_messages(history, "messages", id)
+    // Shown at once; names Slack only gives in `user_profile` are fixed when the lookups are back.
+    let s = Strangers {}
+    let later: Vec<Unnamed> = []
+    let messages = h.parse_noting(history, "messages", id, mut s, mut later)
     h.emit(.ChannelLoaded { id: id.clone(), messages, counted: false, unread: 0, mentions: 0, last_read: "", has_older: jbool(history, "has_more") })
+    let lane = Lane {}
+    h.name_later(mut lane, s, later)
+    close_lane(move lane)
 }
 
 /// Recent messages and unread counts for conversations that are not on screen, fetched together and
@@ -293,11 +397,13 @@ fn Hub.backfill(h: Hub, mut lane: Lane, ids: Vec<str>, trickle: bool) needs { Ne
     let got = h.get_all(mut lane, asks)
     let me = h.me()
     let news = false
+    // Everyone missing from these pages is looked up once, after they are all shown.
+    let s = Strangers {}
+    let later: Vec<Unnamed> = []
     for i in 0..ids.len() {
         let id = ids[i]
         let history = h.answer(mut got, i * 2) ?? continue
-        h.learn_in(history, "messages")
-        let messages = h.parse_messages(history, "messages", id)
+        let messages = h.parse_noting(history, "messages", id, mut s, mut later)
         let has_older = jbool(history, "has_more")
         let (counted, unread, mentions, last_read) = (false, 0u32, 0u32, "")
         let info = h.answer(mut got, i * 2 + 1) ?? std.json.Value.Null
@@ -312,6 +418,7 @@ fn Hub.backfill(h: Hub, mut lane: Lane, ids: Vec<str>, trickle: bool) needs { Ne
         h.emit_later(.ChannelLoaded { id: id.clone(), messages, counted, unread, mentions, last_read, has_older })
     }
     if news { Bell.wake(60) }
+    h.name_later(mut lane, s, later)
 }
 
 fn Hub.load_thread(h: Hub, id: str, parent: str) needs { Net } fails { ApiError } {

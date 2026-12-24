@@ -1,0 +1,79 @@
+namespace slack
+
+// People missing from users.list: channels show first, each person is asked for once, and the names
+// that come back reach the messages already on screen.
+
+fn guests_page(channel: str) -> std.json.Value {
+    js(r#"[
+        {"ts":"1.1","user":"U2","text":"hi"},
+        {"ts":"1.2","user":"W1","text":"from a guest","user_profile":{"display_name":"guest-one"}},
+        {"ts":"1.3","user":"W2","text":"ask <@W3> about it"},
+        {"ts":"1.4","user":"CHGUEST","text":"same guest everywhere"}
+    ]"#.replace("CHGUEST", if channel == "C1" { "W1" } else { "W4" }))
+}
+
+fn guest(id: str) -> std.json.Value { js("{\"user\":{\"id\":\"$id\",\"name\":\"$id\",\"profile\":{\"display_name\":\"Guest $id\"}}}") }
+
+test "people are looked up once, across channels and threads" { provide { std.sys.Clock.Live } { check_once() } }
+
+fn check_once() needs { std.sys.Clock } {
+    let d = fake()
+    let s = Strangers {}
+    let later: Vec<Unnamed> = []
+    let one = d.page(guests_page("C1"), "C1", mut s, mut later)
+    let two = d.page(guests_page("C2"), "C2", mut s, mut later)
+    // Shown at once, with the names Slack sent along.
+    assert one.len() == 4 && two.len() == 4
+    assert one[1].author == "guest-one" && one[2].author == "Unknown" && one[2].text.contains("@someone")
+    // W1 is in both channels and asked for once.
+    assert s.ask == ["W1", "W2", "W3", "W4"] && s.wait.len() == 0
+    assert later.len() == 2 && later[0].was.len() == 3 && later[1].was.len() == 3 && later[1].ids.len() == 4
+    // Another thread that sees the same people waits for these lookups instead of repeating them.
+    let other = Strangers {}
+    let ids = d.strangers(guests_page("C1"), mut other)
+    assert ids.len() == 3 && other.ask.len() == 0 && other.wait == ["W1", "W2", "W3"]
+}
+
+test "names arrive in messages already shown, as if they had been known" { provide { std.sys.Clock.Live } { check_named() } }
+
+fn check_named() needs { std.sys.Clock } {
+    let d = fake()
+    let s = Strangers {}
+    let later: Vec<Unnamed> = []
+    let shown = d.page(guests_page("C1"), "C1", mut s, mut later)
+    let a = sample()
+    a.apply(.ChannelLoaded { id: "C1", messages: shown, counted: false, unread: 0, mentions: 0, last_read: "", has_older: false })
+    // A live edit lands while the lookups are out; its text is newer and must stay.
+    let edited = a.chans[0].messages[3].clone()
+    edited.text = "edited while waiting"
+    a.apply(.Changed { id: "C1", message: edited })
+    for id in s.ask { assert d.record(id, .Some(guest(id))) is .Some(_) }
+    assert d.asking.len() == 0
+    a.apply(d.named(later[0]))
+    // The same page read by a directory that knew everyone from the start.
+    let known = d.page(guests_page("C1"), "C1", mut Strangers {}, mut later)
+    let now = a.chans[0].messages
+    for k in 0..4u64 {
+        assert now[k].author == known[k].author && now[k].initials == known[k].initials && now[k].icon == known[k].icon && now[k].is_bot == known[k].is_bot
+    }
+    assert now[1].author == "Guest W1" && now[2].text.contains("@Guest W3") && now[2].text == known[2].text
+    assert now[3].text == "edited while waiting"
+}
+
+test "no connection leaves a person to be asked again; Slack's no is remembered" { provide { std.sys.Clock.Live } { check_offline() } }
+
+fn check_offline() needs { std.sys.Clock } {
+    let d = fake()
+    let s = Strangers {}
+    let later: Vec<Unnamed> = []
+    let _ = d.page(guests_page("C1"), "C1", mut s, mut later)
+    // W1: the connection dropped. W2: Slack does not know them. W3: answered.
+    assert d.record("W1", .None) is .None
+    assert d.record("W2", .Some(js(r#"{"ok":false,"error":"user_not_found"}"#))) is .Some(u) && u.name == "Unknown"
+    assert d.record("W3", .Some(guest("W3"))) is .Some(_)
+    assert d.asking.len() == 0 && !d.users.contains_str("W1")
+    // Back online, the next look at the page asks only for W1.
+    let again = Strangers {}
+    let _ = d.page(guests_page("C1"), "C1", mut again, mut later)
+    assert again.ask == ["W1"] && again.wait.len() == 0
+}

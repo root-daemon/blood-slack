@@ -78,6 +78,9 @@ pub enum Update {
     ThreadLoaded { id: str, parent: Option<Message>, parent_id: str, replies: Vec<Message> }
     Received { id: str, message: Message }
     Changed { id: str, message: Message }
+    /// The names in messages that were shown before their people were known. `was` is each one's
+    /// text as first shown; text changed since then is newer and stays.
+    Named { id: str, messages: Vec<Message>, was: Vec<str> }
     Deleted { id: str, ts: str }
     Sent { id: str, temp_id: str, message: Message }
     SendFailed { id: str, temp_id: str, error: str }
@@ -148,7 +151,7 @@ pub fn Hub.emit(h: Hub, move u: Update) needs { Bell } {
     // Extras can wait a moment and share a redraw; answers to a click cannot.
     let ms: u32 = match u {
         .Image { .. } => if h.pictures.len() > 0 { 200 } else { 30 }
-        .Bookmarks { .. } | .Online | .Presence { .. } | .Users(_) | .CustomEmoji(_) | .Dnd { .. } => 150
+        .Bookmarks { .. } | .Online | .Presence { .. } | .Users(_) | .Named { .. } | .CustomEmoji(_) | .Dnd { .. } => 150
         _ => 0
     }
     let _ = h.updates.try_send(move u)
