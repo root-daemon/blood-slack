@@ -1,0 +1,65 @@
+namespace slack
+
+// Timing for naming group DMs at sync. Skipped unless BLOOD_SLACK_PERF=1:
+//   BLOOD_SLACK_PERF=1 blood test -k perf --release --show-output
+
+fn perf_json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+fn perf_user_json(i: u64) -> str {
+    "{\"id\":\"U$i\",\"name\":\"user.$i\",\"real_name\":\"User Number $i\",\"profile\":{\"display_name\":\"User $i\",\"real_name\":\"User Number $i\"}}"
+}
+
+fn perf_dir(users: u64) -> Dir {
+    let d = Dir { me: "U0" }
+    for i in 0..users { let _ = d.add_user(perf_json(perf_user_json(i))) }
+    d
+}
+
+/// Three members per group DM: from the end of the list (worst case for a scan), or spread at random.
+fn perf_mpim(k: u64, users: u64, worst: bool, mut rng: std.rand.Rng) -> std.json.Value {
+    let ids: Vec<u64> = []
+    for j in 0..3u64 {
+        ids.push(if worst { users - 1 - (k * 3 + j) % users } else { rng.below(users) })
+    }
+    perf_json("{\"id\":\"G$k\",\"is_mpim\":true,\"name\":\"mpdm-user.${ids[0]}--user.${ids[1]}--user.${ids[2]}-1\",\"num_members\":3}")
+}
+
+fn perf_median(xs: Vec<f64>) -> f64 {
+    let s = xs.clone()
+    s.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    s[s.len() / 2]
+}
+
+/// Names every group DM as the initial sync does (`sync`) or one at a time; returns the median time in ms.
+fn perf_name_mpims(d: Dir, convs: Vec<std.json.Value>, runs: u64, sync: bool) -> (f64, u64) {
+    let times: Vec<f64> = []
+    let n: u64 = 0
+    for _ in 0..runs {
+        let t0 = std.perf.now_ns()
+        n = 0
+        let handles: Map<str, u64> = if sync { d.handle_index() } else { Map.new() }
+        for c in convs { if d.conversation_in(c, handles) is .Some(x) { n += x.members.len() } }
+        times.push((std.perf.now_ns() - t0).to_f64() / 1_000_000.0)
+    }
+    (perf_median(times), n)
+}
+
+test "perf: group DM names at sync" {
+    provide { std.sys.Host } {
+    if std.sys.Env.var("BLOOD_SLACK_PERF") is .Some(on) {
+        if on == "1" {
+            let rng = std.rand.seeded(7)
+            for (users, mpims) in [(200u64, 20u64), (2000, 100), (20000, 1000), (50000, 2000)] {
+                let d = perf_dir(users)
+                for worst in [true, false] {
+                    let convs = [perf_mpim(k, users, worst, mut rng) for k in 0..mpims]
+                    let (ms, n) = perf_name_mpims(d, convs, 7, true)
+                    std.sys.Stdio.eprintln("group DM names: users=$users mpims=$mpims ${if worst { "worst" } else { "typical" }} median_ms=$ms members=$n")
+                    let (one, _) = perf_name_mpims(d, [convs[0].clone()], 7, false)
+                    std.sys.Stdio.eprintln("  one group DM (add_channel): median_ms=$one")
+                }
+            }
+        }
+    }
+    }
+}
