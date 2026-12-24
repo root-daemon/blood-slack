@@ -207,3 +207,12 @@ test "saved certificates come back whole or not at all" {
     b.push(0u8)
     assert(decode_roots(b, "mac 1") is .None)
 }
+
+test "addresses from IPv6-only networks are unwrapped, and nothing else is touched" {
+    assert unwrap_address("64:ff9b::12a1:e557") == "18.161.229.87"
+    assert unwrap_address("64:ff9b::7f00:1") == "127.0.0.1"
+    assert unwrap_address("64:ff9b::1") == "0.0.0.1"
+    assert unwrap_address("64:ff9b::18.161.229.87") == "18.161.229.87"
+    for a in ["18.161.229.87", "2a04:fa87:fffe::c000:4902", "::1", "64:ff9b::", "64:ff9b::1:2:3", "64:ff9b::xyz", "64:ff9b:1::1"] { assert unwrap_address(a) == a }
+    assert unwrap_all(["64:ff9b::12a1:e557", "18.161.229.87", "10.0.0.1"]) == ["18.161.229.87", "10.0.0.1"]
+}

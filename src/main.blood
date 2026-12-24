@@ -9,7 +9,7 @@ pub fn main() -> u8 {
         let fake = api_base() != API_BASE
         let folder = "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/${if fake { "local.blood-slack.test" } else { "local.blood-slack" }}"
         try {
-            provide { http.HostLookup.Cached(LOOKUP_NS), RootsOnce(folder), http.Client.Reactor(http.ClientReactorConfig { allow_http: fake, allow_private_ips: fake }) } { run(folder) }
+            provide { Unwrapped, http.HostLookup.Cached(LOOKUP_NS), RootsOnce(folder), http.Client.Reactor(http.ClientReactorConfig { allow_http: fake, allow_private_ips: fake }) } { run(folder) }
         } catch { std.sys.IoError { .. } => 1 }
     }
 }

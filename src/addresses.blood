@@ -1,0 +1,45 @@
+/// Makes the app work on networks that only speak IPv6, such as many phone hotspots.
+///
+/// There, IPv4 addresses arrive wrapped in an IPv6 one (`64:ff9b::` and the four bytes, RFC 6052).
+/// Blood's HTTP client refuses that whole range as private, and one refused address is enough to
+/// give up on a host. Unwrapping puts the real address in front of the same check, so a wrapped
+/// private address is still refused. macOS routes plain IPv4 on these networks by itself.
+namespace slack
+
+const WRAPPED: str = "64:ff9b::"
+
+pub layer Unwrapped: http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } { unwrap_all(http.HostLookup.resolve(host)?) }
+}
+
+pub fn unwrap_all(found: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in found {
+        let plain = unwrap_address(a)
+        if !out.contains(plain) { out.push(plain) }
+    }
+    out
+}
+
+/// `64:ff9b::12a1:e557` as `18.161.229.87`. Anything else comes back as it is.
+pub fn unwrap_address(a: str) -> str {
+    if !a.starts_with(WRAPPED) { return a.clone() }
+    let rest = a[WRAPPED.len()..a.len()].clone()
+    if rest.contains(".") { return if rest.contains(":") { a.clone() } else { rest } }
+    let parts = rest.split(":")
+    if rest == "" || parts.len() > 2 { return a.clone() }
+    let v: u32 = 0
+    for p in parts { v = (v << 16) | (hex16(p) ?? return a.clone()) }
+    "${v >> 24}.${(v >> 16) & 255}.${(v >> 8) & 255}.${v & 255}"
+}
+
+fn hex16(s: str) -> Option<u32> {
+    if s.len() == 0 || s.len() > 4 { return .None }
+    let v: u32 = 0
+    let b: [u8] = s
+    for c in b {
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        v = v * 16 + d.to_u32()
+    }
+    .Some(v)
+}
