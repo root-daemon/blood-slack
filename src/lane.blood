@@ -16,13 +16,16 @@ fn Hub.open_lane(h: Hub) -> Option<http.H2Socket> needs { Net } {
     } catch { _ => .None }
 }
 
-fn status_of(m: http.H2Message) -> str {
-    for f in m.headers { if f.named(":status") { return std.text.from_utf8_lossy(f.value) } }
+fn status_of(m: http.H2Message) -> str { header_of(m, ":status") }
+
+fn header_of(m: http.H2Message, name: str) -> str {
+    for f in m.headers { if f.named(name) { return std.text.from_utf8_lossy(f.value) } }
     ""
 }
 
-/// Asks for everything at once. An answer is missing when it did not arrive or Slack was too busy.
-fn Hub.ask_lane(h: Hub, mut lane: Lane, asks: Vec<Ask>) -> Vec<Option<Vec<u8>>> needs { Net } {
+/// Asks for everything at once. An answer is missing when it did not arrive or Slack was too busy;
+/// `busy` marks the latter, and `wait_s` is the longest wait Slack asked for.
+fn Hub.ask_lane(h: Hub, mut lane: Lane, asks: Vec<Ask>, mut busy: Vec<bool>, mut wait_s: u64) -> Vec<Option<Vec<u8>>> needs { Net } {
     let out: Vec<Option<Vec<u8>>> = [.None for _ in asks]
     if !is_safe_token(h.user_token) { return out }
     let taken = std.mem.replace(mut lane.socket, .None)
@@ -48,6 +51,10 @@ fn Hub.ask_lane(h: Hub, mut lane: Lane, asks: Vec<Ask>) -> Vec<Option<Vec<u8>>> 
                     if ids.remove(stream) is .Some(i) {
                         left -= 1
                         if status_of(message) != "429" { out[i] = .Some(message.body) }
+                        else {
+                            busy[i] = true
+                            wait_s = std.num.max(wait_s, std.text.parse_u64(header_of(message, "retry-after")) ?? 5)
+                        }
                     }
                 }
                 .Some(.Reset { stream, .. }) => { if ids.remove(stream) is .Some(_) { left -= 1 } }

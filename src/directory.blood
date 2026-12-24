@@ -13,6 +13,10 @@ pub struct Dir {
     known: Set<str> = Set.new()
     /// People some thread is looking up right now, so no other thread asks for them too.
     asking: Set<str> = Set.new()
+    /// Some thread has a round of lookups out, see `Hub.look_up`.
+    looking: bool = false
+    /// Messages whose people Slack could not be reached for, to name on reconnect.
+    parked: Vec<Unnamed> = []
 }
 
 pub fn Dir.user_name(d: Dir, id: view str) -> str {

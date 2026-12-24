@@ -77,3 +77,75 @@ fn check_offline() needs { std.sys.Clock } {
     let _ = d.page(guests_page("C1"), "C1", mut again, mut later)
     assert again.ask == ["W1"] && again.wait.len() == 0
 }
+
+test "a live message shows at once and is named later" { provide { std.sys.Clock.Live } { check_live() } }
+
+fn check_live() needs { std.sys.Clock } {
+    let d = fake()
+    // Another thread is already looking W1 up; the live message must not wait for it.
+    let busy = Strangers {}
+    d.claim(["W1"], mut busy)
+    let later: Vec<Unnamed> = []
+    let raw = js(r#"{"ts":"9.1","user":"W1","text":"live, with <@W2>","user_profile":{"display_name":"guest-one"}}"#)
+    let .Some(m) = d.live_message(raw, "C1", mut later) else { assert false
+ return }
+    assert m.author == "guest-one" && m.text.contains("@someone")
+    // Nothing new is claimed on the live connection: the worker that names them does that.
+    assert d.asking.len() == 1 && d.asking.contains_str("W1") && later.len() == 1 && later[0].ids == ["W1", "W2"]
+    let worker = Strangers {}
+    d.claim(later[0].ids, mut worker)
+    assert worker.ask == ["W2"] && worker.wait == ["W1"]
+    for id in ["W1", "W2"] { let _ = d.record(id, .Some(guest(id))) }
+    let a = sample()
+    a.receive("C1", m)
+    a.apply(d.named(later[0]))
+    let at = a.chans[0].messages.find_index({ x => x.id == "9.1" }) ?? 999
+    let now = a.chans[0].messages[at]
+    assert now.author == "Guest W1" && now.text.contains("@Guest W2")
+}
+
+test "lookups go at most four at a time, and busy ones go first again" {
+    let r = Rounds { queue: ["W1", "W2", "W3", "W4", "W5", "W6", "W7", "W8", "W9"] }
+    let first = r.next()
+    assert first == ["W1", "W2", "W3", "W4"] && LOOKUPS_AT_ONCE <= 4
+    // Slack was too busy for two of them: they lead the next round.
+    assert r.again(["W2", "W4"]).len() == 0
+    assert r.next() == ["W2", "W4", "W5", "W6"]
+    let rounds: u64 = 0
+    while r.queue.len() > 0 { assert r.next().len() <= 4; rounds += 1 }
+    assert rounds == 1
+    // W2 was refused once; after LOOKUP_TRIES refusals it is given up on, to be asked again later.
+    let refused: u64 = 1
+    while refused + 1 < LOOKUP_TRIES { assert r.again(["W2"]).len() == 0; let _ = r.next(); refused += 1 }
+    assert r.again(["W2"]) == ["W2"] && r.queue.len() == 0
+    // One round at a time across threads: a second thread waits for the turn.
+    let d = Dir {}
+    assert d.take_turn() && !d.take_turn()
+    d.looking = false
+    assert d.take_turn()
+}
+
+test "people Slack could not be reached for are asked again on reconnect" {
+    let dir = std.sync.Mutex.new(Dir {})
+    let q = std.sync.Channel.new<Cmd>(0)
+    let slow = std.sync.Channel.new<Cmd>(0)
+    let u = std.sync.Channel.new<Update>(0)
+    {
+        let h = Hub { dir, jobs: q, pictures: q, slow, updates: u, base: API_BASE, user_token: "", app_token: "", folder: "", cache: "", downloads: "" }
+        h.dir.with { mut d => d.parked.push(Unnamed { channel: "C1", raw: js(r#"[{"ts":"1.1","user":"W1","text":"x"}]"#), ids: ["W1"], was: [("1.1", "x")] }) }
+        h.requeue()
+        assert h.dir.with { d => d.parked.len() } == 0
+        let sent = q.try_recv()
+        assert sent is .Ok(.Rename { tries: 0, pages }) && pages.len() == 1 && pages[0].ids == ["W1"]
+        // Nothing parked: nothing sent.
+        h.requeue()
+        assert q.try_recv() is .Err(_)
+        // A retry waits on the slow queue, not in front of clicks.
+        h.send(.Rename { pages: [], tries: 1 })
+        assert slow.try_recv() is .Ok(.Rename { tries: 1, .. }) && q.try_recv() is .Err(_)
+    }
+    std.sync.Channel.release(move q)
+    std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move u)
+    let _ = std.sync.Mutex.into_inner(move dir)
+}

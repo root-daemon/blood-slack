@@ -166,11 +166,20 @@ fn ask_url(base: str, k: Ask) -> str {
 
 /// Answers to several reads, still as Slack sent them. Each is unpacked when it is needed and let go
 /// again, because together they are large.
-pub struct Answers { asks: Vec<Ask>, bodies: Vec<Option<Vec<u8>>>, down: bool = false }
+pub struct Answers {
+    asks: Vec<Ask>
+    bodies: Vec<Option<Vec<u8>>>
+    down: bool = false
+    /// Which ones Slack turned away as too busy (429), and the longest wait it asked for, in seconds.
+    busy: Vec<bool> = []
+    wait_s: u64 = 0
+}
 
 /// Makes all of these reads at the same time from one thread.
 pub fn Hub.get_all(h: Hub, mut lane: Lane, move asks: Vec<Ask>) -> Answers needs { Net } {
-    let got = h.ask_lane(mut lane, asks)
+    let busy: Vec<bool> = [false for _ in asks]
+    let wait_s: u64 = 0
+    let got = h.ask_lane(mut lane, asks, mut busy, mut wait_s)
     let reqs: Vec<http.ClientRequest> = []
     if is_safe_token(h.user_token) && got.all({ g => g is .None }) {
         for k in asks {
@@ -181,11 +190,21 @@ pub fn Hub.get_all(h: Hub, mut lane: Lane, move asks: Vec<Ask>) -> Answers needs
     }
     if asks.len() > 0 && reqs.len() == asks.len() {
         got.clear()
+        busy.clear()
         for r in move http.Client.execute_all(reqs, SIDE_BY_SIDE) {
-            match move r { .Ok(x) => got.push(if x.status == 429 { .None } else { .Some(x.body) }), .Err(_) => got.push(.None) }
+            let limited = false
+            match move r {
+                .Ok(x) => {
+                    limited = x.status == 429
+                    if limited { wait_s = std.num.max(wait_s, std.text.parse_u64(x.header("retry-after") ?? "") ?? 5) }
+                    got.push(if limited { .None } else { .Some(x.body) })
+                }
+                .Err(_) => got.push(.None)
+            }
+            busy.push(limited)
         }
     }
-    Answers { asks, bodies: got }
+    Answers { asks, bodies: got, busy, wait_s }
 }
 
 /// Answer number `i`. One that did not get through is asked for again on its own, with the usual waits.

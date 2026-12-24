@@ -46,6 +46,9 @@ app.kill(); srv.kill(); app.wait(); srv.wait()
 info = [l.split("\t") for l in open(logf) if "\tusers.info\t" in l]
 ok = [r[3].strip() for r in info if r[3].strip() != "429"]
 dups = len(ok) - len(set(ok))
+ev = sorted([(float(r[0]), 1) for r in info] + [(float(r[1]), -1) for r in info], key=lambda e: (e[0], e[1]))
+cur = peak = 0
+for _, d in ev: cur += d; peak = max(peak, cur)
 fmt = lambda x: "-" if x is None else f"{x:.2f}"
-print(f"first_shown={fmt(first)} all_shown={fmt(shown)} all_named={fmt(named)} users_info={len(info)} answered={len(ok)} dup={dups} names={last[1]}/{last[0]} n429={sum(1 for l in open(logf) if l.rstrip().endswith(chr(9)+'429'))}")
+print(f"first_shown={fmt(first)} all_shown={fmt(shown)} all_named={fmt(named)} users_info={len(info)} answered={len(ok)} dup={dups} peak_in_flight={peak} names={last[1]}/{last[0]} n429={sum(1 for l in open(logf) if l.rstrip().endswith(chr(9)+'429'))}")
 shutil.rmtree(tmp, ignore_errors=True)

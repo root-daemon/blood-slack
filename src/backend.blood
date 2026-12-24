@@ -12,7 +12,11 @@ const SOCKET_IDLE_MS: u64 = 20_000
 /// Most people looked up for one page of messages.
 const LOOKUPS_PER_PAGE: u64 = 20
 /// `users.info` calls in flight at once.
-const LOOKUPS_AT_ONCE: u64 = 8
+const LOOKUPS_AT_ONCE: u64 = 4
+/// Times one person is asked for while Slack says it is too busy.
+const LOOKUP_TRIES: u64 = 3
+/// Retries, with growing waits, for people Slack could not be reached for; then on reconnect.
+const LOOKUP_RETRIES: u64 = 5
 /// How long to wait for people another thread is already looking up.
 const LOOKUP_WAIT_MS: i64 = 10_000
 
@@ -269,23 +273,69 @@ fn Dir.strangers(mut d: Dir, raw: std.json.Value, mut s: Strangers) -> Vec<str> 
     for id in missing.items() {
         if ids.len() == LOOKUPS_PER_PAGE { break }
         ids.push(id.clone())
-        if s.ask.contains(id) || s.wait.contains(id) { continue }
-        if d.asking.insert(id.clone()) { s.ask.push(id.clone()) } else { s.wait.push(id.clone()) }
     }
+    d.claim(ids, mut s)
     ids
 }
 
+/// Claims the people in `ids` still unknown: into `s.ask` when nobody is looking them up yet.
+fn Dir.claim(mut d: Dir, ids: Vec<str>, mut s: Strangers) {
+    for id in ids {
+        if d.users.contains_str(id) || s.ask.contains(id) || s.wait.contains(id) { continue }
+        if d.asking.insert(id.clone()) { s.ask.push(id.clone()) } else { s.wait.push(id.clone()) }
+    }
+}
+
+/// The turn to send a round of lookups; false while another thread has it.
+fn Dir.take_turn(mut d: Dir) -> bool {
+    if d.looking { return false }
+    d.looking = true
+    true
+}
+
+/// Gives claims back unused.
+fn Dir.release(mut d: Dir, s: Strangers) { for id in s.ask { let _ = d.asking.remove(id) } }
+
+/// The people still to look up, LOOKUPS_AT_ONCE at a time. Ones Slack was too busy for go first
+/// again, up to LOOKUP_TRIES times.
+struct Rounds { queue: Vec<str>, tries: Map<str, u64> = Map.new() }
+
+fn Rounds.next(mut r: Rounds) -> Vec<str> {
+    let n = std.num.min(LOOKUPS_AT_ONCE, r.queue.len())
+    let out = r.queue[0..n].to_vec()
+    r.queue.drop_front(n)
+    out
+}
+
+/// Puts `ids` back at the front; returns the ones tried too often to put back.
+fn Rounds.again(mut r: Rounds, ids: Vec<str>) -> Vec<str> {
+    let back: Vec<str> = []
+    let out: Vec<str> = []
+    for id in ids {
+        let n = (r.tries.get_cloned_str(id) ?? 0) + 1
+        r.tries.insert(id.clone(), n)
+        if n < LOOKUP_TRIES { back.push(id.clone()) } else { out.push(id.clone()) }
+    }
+    back.append_move(std.mem.take(mut r.queue))
+    r.queue = back
+    out
+}
+
 /// Looks people up a few at a time, side by side, then waits for the ones others are looking up.
+/// When Slack is too busy the whole batch pauses as long as it asks.
 fn Hub.look_up(h: Hub, mut lane: Lane, s: Strangers) needs { Net } {
     let learned: Vec<User> = []
-    let at: u64 = 0
-    while at < s.ask.len() {
-        let ids = s.ask[at..std.num.min(at + LOOKUPS_AT_ONCE, s.ask.len())].to_vec()
-        at += ids.len()
+    let r = Rounds { queue: s.ask.clone() }
+    while r.queue.len() > 0 {
+        // One round at a time across all threads, so at most LOOKUPS_AT_ONCE are in flight.
+        while !(h.dir.with { mut d => d.take_turn() }) { sleep_ms(10) }
+        let ids = r.next()
         // One alone goes over the shared connections rather than a lane of its own.
         let got = if ids.len() == 1 { Answers { asks: [], bodies: [] } } else { h.get_all(mut lane, [Ask { method: "users.info", params: [("user", id.clone())] } for id in ids]) }
+        let busy: Vec<str> = []
         for i in 0..ids.len() {
             let id = ids[i]
+            if ids.len() > 1 && got.busy[i] { busy.push(id.clone()); continue }
             let v: Option<std.json.Value> = .Some(std.json.Value.Null)
             try {
                 v = .Some(if ids.len() == 1 { h.get("users.info", [("user", id.clone())])? } else { h.answer(mut got, i)? })
@@ -293,6 +343,13 @@ fn Hub.look_up(h: Hub, mut lane: Lane, s: Strangers) needs { Net } {
             let got_user = h.dir.with { mut d => d.record(id, v) }
             if move got_user is .Some(u) { learned.push(u) }
         }
+        if busy.len() > 0 {
+            // Still busy after several tries: not reached, so asked for again later.
+            for id in r.again(busy) { let _ = h.dir.with { mut d => d.record(id, .None) } }
+            // Still holding the turn, so every lookup waits as long as Slack asked.
+            sleep_ms(1000 * std.num.clamp(got.wait_s, 1, 60).to_i64())
+        }
+        h.dir.with { mut d => d.looking = false }
     }
     if learned.len() > 0 { h.emit(.Users(learned)) }
     let waited: i64 = 0
@@ -323,8 +380,8 @@ fn Hub.learn(h: Hub, raw: std.json.Value) needs { Net } {
     close_lane(move lane)
 }
 
-/// A page of messages shown before everyone in it was known: their ids, and each message naming
-/// one of them with its text as shown.
+/// Messages shown before everyone in them was known (`raw` is one message or a list): who is
+/// missing, and each message naming one of them with its text as shown.
 struct Unnamed { channel: str, raw: std.json.Value, ids: Vec<str>, was: Vec<(str, str)> }
 
 /// Messages from `raw[key]`, noting in the same look who is missing, so nobody arrives unseen in
@@ -339,36 +396,79 @@ fn Dir.page(mut d: Dir, list: std.json.Value, id: str, mut s: Strangers, mut lat
     for i in 0..list.len() {
         if list.at_view(i) is .Some(m) { if d.message(m, id) is .Some(x) { out.push(x.clone()) } }
     }
-    let ids = d.strangers(list, mut s)
     sort_messages(mut out)
-    if ids.len() > 0 {
-        let was = [(m.id.clone(), m.text.clone()) for m in out if ids.any({ p => m.user_id == p || m.text.contains("(slack-user:$p)") })]
-        later.push(Unnamed { channel: id.clone(), raw: list.clone(), ids, was })
-    }
+    d.note_unnamed(list, id, out, mut s, mut later)
     out
 }
 
-/// Looks up everyone these pages are missing, all together, then names them on screen.
-fn Hub.name_later(h: Hub, mut lane: Lane, s: Strangers, later: Vec<Unnamed>) needs { Net } {
+/// Adds `raw` to `later` when the messages shown from it name people the directory lacks.
+fn Dir.note_unnamed(mut d: Dir, raw: std.json.Value, id: str, shown: Vec<Message>, mut s: Strangers, mut later: Vec<Unnamed>) {
+    let ids = d.strangers(raw, mut s)
+    if ids.len() == 0 { return }
+    let was = [(m.id.clone(), m.text.clone()) for m in shown if ids.any({ p => m.user_id == p || m.text.contains("(slack-user:$p)") })]
+    later.push(Unnamed { channel: id.clone(), raw: raw.clone(), ids, was })
+}
+
+/// A live message, at once and with the names Slack sent along. Who is missing goes to `later`
+/// for a worker to look up, so the live connection never waits for that.
+fn Dir.live_message(mut d: Dir, raw: std.json.Value, id: str, mut later: Vec<Unnamed>) -> Option<Message> needs { std.sys.Clock } {
+    let made = d.message(raw, id)
+    let shown: Vec<Message> = if made is .Some(m) { [m.clone()] } else { [] }
+    let s = Strangers {}
+    d.note_unnamed(raw, id, shown, mut s, mut later)
+    // The worker claims them itself.
+    d.release(s)
+    made
+}
+
+/// Looks up everyone these pages are missing, all together, then names them on screen. Pages with
+/// people Slack could not be reached for are tried again: soon, and once more on reconnect.
+fn Hub.name_later(h: Hub, mut lane: Lane, s: Strangers, later: Vec<Unnamed>, tries: u64) needs { Net } {
     if later.len() == 0 { return }
     h.look_up(mut lane, s)
+    let again: Vec<Unnamed> = []
     for p in later {
-        let named = h.dir.with { d => d.named(p) }
-        if named is .Named { messages, .. } { if messages.len() == 0 { continue } }
-        h.emit(named)
+        // Still unknown: not reached, here or by the thread that was looking them up.
+        let (named, missed) = h.dir.with { d => (d.named(p), p.ids.any({ id => !d.users.contains_str(id) })) }
+        let empty = if named is .Named { messages, .. } { messages.len() == 0 } else { true }
+        if !empty { h.emit(named) }
+        if missed { again.push(p.clone()) }
     }
+    if again.len() == 0 { return }
+    if tries < LOOKUP_RETRIES { h.send(.Rename { pages: again, tries: tries + 1 }) }
+    else { h.dir.with { mut d => d.parked.append_move(again) } }
+}
+
+/// Names the people in `pages`, who may have been learned meanwhile.
+fn Hub.rename(h: Hub, pages: Vec<Unnamed>, tries: u64) needs { Net } {
+    // Retries wait on the slow queue: 2, 4, 8... seconds.
+    if tries > 0 { sleep_ms(1000 * std.num.min(1i64 << tries.to_i64(), 60)) }
+    let s = Strangers {}
+    h.dir.with { mut d => for p in pages { d.claim(p.ids, mut s) } }
+    let lane = Lane {}
+    h.name_later(mut lane, s, pages, tries)
+    close_lane(move lane)
+}
+
+/// Back online: pages whose people could not be reached are tried again.
+fn Hub.requeue(h: Hub) {
+    let pages = h.dir.with { mut d => std.mem.take(mut d.parked) }
+    if pages.len() > 0 { h.send(.Rename { pages, tries: 0 }) }
 }
 
 /// The messages of `p` that name someone, as they read now.
 fn Dir.named(d: Dir, p: Unnamed) -> Update needs { std.sys.Clock } {
     let messages: Vec<Message> = []
     let was: Vec<str> = []
-    for i in 0..p.raw.len() {
-        let .Some(m) = p.raw.at_view(i) else { break }
-        let .Some(x) = d.message(m, p.channel) else { continue }
-        for w in p.was { if w.0 == x.id { messages.push(x.clone()); was.push(w.1.clone()) } }
-    }
+    if p.raw.is_array() {
+        for i in 0..p.raw.len() { if p.raw.at_view(i) is .Some(m) { d.name_one(m, p, mut messages, mut was) } }
+    } else { d.name_one(p.raw, p, mut messages, mut was) }
     .Named { id: p.channel.clone(), messages, was }
+}
+
+fn Dir.name_one(d: Dir, m: std.json.Value, p: Unnamed, mut messages: Vec<Message>, mut was: Vec<str>) needs { std.sys.Clock } {
+    let .Some(x) = d.message(m, p.channel) else { return }
+    for w in p.was { if w.0 == x.id { messages.push(x.clone()); was.push(w.1.clone()) } }
 }
 
 fn Hub.learn_in(h: Hub, v: std.json.Value, key: str) needs { Net } { if v.get_view(key) is .Some(list) { h.learn(list) } }
@@ -382,7 +482,7 @@ fn Hub.load_channel(h: Hub, id: str) needs { Net } fails { ApiError } {
     let messages = h.parse_noting(history, "messages", id, mut s, mut later)
     h.emit(.ChannelLoaded { id: id.clone(), messages, counted: false, unread: 0, mentions: 0, last_read: "", has_older: jbool(history, "has_more") })
     let lane = Lane {}
-    h.name_later(mut lane, s, later)
+    h.name_later(mut lane, s, later, 0)
     close_lane(move lane)
 }
 
@@ -418,7 +518,7 @@ fn Hub.backfill(h: Hub, mut lane: Lane, ids: Vec<str>, trickle: bool) needs { Ne
         h.emit_later(.ChannelLoaded { id: id.clone(), messages, counted, unread, mentions, last_read, has_older })
     }
     if news { Bell.wake(60) }
-    h.name_later(mut lane, s, later)
+    h.name_later(mut lane, s, later, 0)
 }
 
 fn Hub.load_thread(h: Hub, id: str, parent: str) needs { Net } fails { ApiError } {
@@ -459,6 +559,7 @@ fn Hub.do_post(h: Hub, method: str, body: str) needs { Net } fails { ApiError } 
 fn Hub.handle(h: Hub, move cmd: Cmd) needs { Net } fails { ApiError } {
     match move cmd {
         .OpenChannel { id } => h.load_channel(id)?
+        .Rename { pages, tries } => h.rename(pages, tries)
         .Backfill { ids } => { let lane = Lane {}; h.backfill(mut lane, ids, false); close_lane(move lane) }
         .LoadAround { id, ts } => h.load_around(id, ts)?
         .LoadOlder { id, before } => {
@@ -913,6 +1014,7 @@ fn Hub.socket_session(h: Hub, mut last_seen: i64, mut recent: Vec<str>) needs { 
             let kind = jstr(v, "type")
             if kind == "hello" {
                 h.emit(.Online)
+                h.requeue()
                 // Events sent while we were away are gone, so read them back.
                 if now_secs() - last_seen > 5 { h.emit(.CaughtUp) }
             } else if kind == "disconnect" {
@@ -971,17 +1073,19 @@ fn Hub.message_event(h: Hub, ev: std.json.Value, id: str) needs { Net } {
     if subtype == "message_deleted" { h.emit(.Deleted { id: id.clone(), ts: jstr(ev, "deleted_ts") }) }
     else if subtype == "message_changed" {
         let .Some(raw) = ev.get_view("message") else { return }
-        h.learn(raw)
-        let made = h.dir.with { d => d.message(raw, id) }
+        let later: Vec<Unnamed> = []
+        let made = h.dir.with { mut d => d.live_message(raw, id, mut later) }
         if move made is .Some(m) { h.emit(.Changed { id: id.clone(), message: m }) }
+        if later.len() > 0 { h.send(.Rename { pages: later, tries: 0 }) }
     } else if subtype != "message_replied" {
-        h.learn(ev)
+        let later: Vec<Unnamed> = []
         if subtype == "channel_topic" || subtype == "group_topic" {
             h.emit(.TopicChanged { id: id.clone(), topic: h.dir.with { d => d.line(jstr(ev, "topic")) } })
         }
-        let made = h.dir.with { d => d.message(ev, id) }
+        let made = h.dir.with { mut d => d.live_message(ev, id, mut later) }
         // A DM or channel that did not exist at startup.
         if !h.knows(id) { h.add_channel(id) ?? () }
         if move made is .Some(m) { h.emit(.Received { id: id.clone(), message: m }) }
+        if later.len() > 0 { h.send(.Rename { pages: later, tries: 0 }) }
     }
 }

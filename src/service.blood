@@ -18,6 +18,8 @@ pub enum HitList { Search(str), Mentions, Threads, Later, Pins(str) }
 
 pub enum Cmd {
     OpenChannel { id: str }
+    /// Look up the people these messages name and put their names in; `tries` counts retries.
+    Rename { pages: Vec<Unnamed>, tries: u64 }
     /// Recent messages and unread counts for conversations that are not on screen.
     Backfill { ids: Vec<str> }
     /// Show the part of a conversation around one message.
@@ -165,5 +167,6 @@ pub fn Hub.emit_later(h: Hub, move u: Update) { let _ = h.updates.try_send(move 
 pub fn Hub.send(h: Hub, move c: Cmd) {
     if c is .FetchImage { .. } { let _ = h.pictures.try_send(move c) }
     else if c is .PollPresence { .. } { let _ = h.slow.try_send(move c) }
+    else if c is .Rename { tries, .. } && tries > 0 { let _ = h.slow.try_send(move c) }
     else { let _ = h.jobs.try_send(move c) }
 }
