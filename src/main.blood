@@ -178,8 +178,10 @@ fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs 
     if a.fonts.missing.len() > 0 {
         let more = false
         let _ = r.with_window(.Main) { mut sh => more = a.fonts.measure_missing(sh) }
-        if more { a.laid_w = 0.0; a.sync(); changed = true; save_fonts(h.folder, a.fonts) }
+        if more { a.measured(); changed = true; save_fonts(h.folder, a.fonts) }
     }
+    // Rows for an older width are laid out a chunk at a time, one chunk per turn of the loop.
+    if a.unsettled { changed = true }
     if was_dirty && !a.dirty { changed = true }
     a.want_pictures()
     a.evict(mut dropped)

@@ -1,0 +1,171 @@
+namespace slack
+
+// Rows laid out lazily after a width change, or again for newly measured characters, must end
+// up exactly as a full relayout would make them, without moving what is being read.
+
+struct Lcg { s: u64 }
+
+@overflow(wrap)
+fn Lcg.next(mut r: Lcg, n: u64) -> u64 {
+    r.s = r.s * 6364136223846793005 + 1442695040888963407
+    (r.s >> 33) % n
+}
+
+const WIDE_CHARS: [str; 6] = ["漢", "字", "日", "本", "語", "…"]
+
+fn lazy_app(n: u64, mut rng: Lcg) -> App {
+    let a = App { me: "U1", now: 1_800_000_000, focused: true, active: "C1", online: true, w: 1240.0 }
+    a.users.insert("U2", User { id: "U2", name: "Jane Doe", handle: "jane", real_name: "Jane Doe" })
+    let ms: Vec<Message> = []
+    for i in 0..n {
+        let words = 3 + rng.next(60)
+        let text = ""
+        for k in 0..words {
+            if k > 0 { text.push(" ") }
+            text.push(if rng.next(9) == 0 { WIDE_CHARS[rng.next(5)] } else { "word${rng.next(1000)}" })
+        }
+        let m = msg("${1000 + i * 400}.000100", (1000 + i * 400).to_f64(), if rng.next(3) == 0 { "U2" } else { "U1" }, text)
+        m.date = "Day ${i / 40}"
+        if rng.next(25) == 0 { m.attachments = [Attachment { service: "Site 日", author: "Someone with a long name", title: "Title 本", text: "some text 語" }] }
+        if rng.next(30) == 0 { m.notice = true; m.text = "joined the channel and said something long enough to be cut short 字 ${"x".repeat(200)}" }
+        ms.push(m)
+    }
+    a.chans = [Conversation { id: "C1", name: "general", kind: .Public, loaded: true, messages: ms, last_read: "99999999.0" }]
+    for _ in 0..SLOTS * 128 { a.fonts.ascii.push(8.0) }
+    a.sync()
+    a
+}
+
+/// Everything about a row that layout decides.
+fn row_sig(r: Row) -> str {
+    let s = "${r.key}/${r.ix}/${r.compact}/${r.h}:"
+    for p in r.parts {
+        s.push("${p.h},")
+        match p.kind {
+            .Text { lines, .. } | .Code { lines } | .AttTitle { lines } => { for l in lines { s.push("[${l.w}"); for x in l.runs { s.push("|${x.text}") }; s.push("]") } }
+            .Notice(t) | .AttHead(t) => s.push(t)
+            .Reactions { from, to } => s.push("r$from-$to")
+            _ => {}
+        }
+    }
+    s
+}
+
+fn sigs(rows: Vec<Row>) -> Vec<str> { [row_sig(r) for r in rows] }
+
+/// The rows a full relayout makes at the current width and fonts.
+fn full_relayout(mut a: App) -> Vec<str> {
+    let keep = a.feed.rows.clone()
+    a.relay = true
+    let fresh = a.make_rows(false, a.stage_w(), [], (0, 0), 0)
+    a.relay = false
+    a.feed.rows = keep
+    sigs(fresh)
+}
+
+fn settle(mut a: App) {
+    a.sync()
+    let turns: u64 = 0
+    while a.unsettled { a.sync(); turns += 1; assert turns < 100 }
+}
+
+test "rows laid out lazily after width changes match a full relayout and keep the place" {
+    let rng = Lcg { s: 7 }
+    let a = lazy_app(1500, mut rng)
+    for round in 0..6u64 {
+        // Somewhere in the first third, so no width can pull the end of the list into view.
+        let total = a.feed.list.rows.total()
+        let _ = a.feed.list.scroll_to(rng.next((total / 3).to_u64()).to_i64())
+        a.feed.stick = false
+        let frames = 1 + rng.next(12)
+        for _ in 0..frames {
+            let row = a.feed.list.anchor.row
+            let key = a.feed.rows[row].key
+            let within = a.feed.list.anchor.within
+            a.w = 900.0 + rng.next(700).to_f32()
+            a.sync()
+            // The message at the top of the screen stays exactly where it was.
+            let at = a.feed.rows.find_index({ r => r.key == key }) ?? 999_999
+            assert at != 999_999
+            assert a.feed.list.offset() - a.feed.list.rows.top(at) == within
+            // What is on screen, and two screens either side, is laid out for this width.
+            let (lo, hi) = a.feed.near()
+            assert !a.feed.stale(a.stage_w(), lo, hi)
+        }
+        // A long channel leaves rows far away for later.
+        if round == 0 { assert a.unsettled }
+        settle(mut a)
+        assert !a.unsettled
+        assert sigs(a.feed.rows) == full_relayout(mut a)
+    }
+}
+
+test "a short channel is laid out in full on every width change" {
+    let rng = Lcg { s: 11 }
+    let a = lazy_app(300, mut rng)
+    for _ in 0..5u64 {
+        a.w = 900.0 + rng.next(700).to_f32()
+        a.sync()
+        assert !a.unsettled
+        assert sigs(a.feed.rows) == full_relayout(mut a)
+    }
+}
+
+test "newly measured characters lay out only the rows that use them" {
+    let rng = Lcg { s: 3 }
+    let a = lazy_app(400, mut rng)
+    // Characters are drawn at a guessed width until the Mac measures them.
+    assert a.fonts.missing.len() > 0
+    for round in 0..8u64 {
+        let w = a.stage_w()
+        // Mark every row so that any row laid out again shows.
+        for i in 0..a.feed.rows.len() { a.feed.rows[i].h += 10_000.0 }
+        // Text typed in the composer, then some of the waiting characters measured.
+        let typed = std.text.from_scalar((0x4E00 + round * 7 + 1000).to_u32())
+        a.main.box.set("hi $typed")
+        a.sync()
+        let todo = std.mem.take(mut a.fonts.missing)
+        let measured: Vec<str> = []
+        for c in todo {
+            if rng.next(2) == 0 || std.text.from_scalar(c) == typed {
+                a.fonts.add_wide(c, 6.0 + rng.next(14).to_f32())
+                measured.push(std.text.from_scalar(c))
+            } else { a.fonts.missing.push(c) }
+        }
+        // Text cut short ends in an ellipsis, which no message needs to contain.
+        if round == 2 { a.fonts.add_wide(0x2026, 13.0); measured.push("…") }
+        a.measured()
+        let i = a.find("C1") ?? 0
+        for r in a.feed.rows {
+            if !(r.kind is .Message) { continue }
+            let m = a.chans[i].messages[r.ix]
+            let uses = false
+            for s in measured {
+                if m.text.contains(s) || m.author.contains(s) { uses = true }
+                for x in m.attachments { if x.title.contains(s) || x.text.contains(s) || x.service.contains(s) || x.author.contains(s) { uses = true } }
+                if s == "…" && (m.notice || m.attachments.len() > 0) { uses = true }
+            }
+            // Laid out again exactly when it uses a measured character.
+            assert (r.h < 10_000.0) == uses
+        }
+        assert a.fonts.fresh.len() == 0
+        for k in 0..a.feed.rows.len() { if a.feed.rows[k].h >= 10_000.0 { a.feed.rows[k].h -= 10_000.0 } }
+        assert sigs(a.feed.rows) == full_relayout(mut a)
+        assert a.stage_w() == w
+    }
+}
+
+test "a new character typed in the composer lays nothing out again" {
+    let a = lazy_app(200, mut Lcg { s: 5 })
+    for c in std.mem.take(mut a.fonts.missing) { a.fonts.add_wide(c, 12.0) }
+    a.dirty = true
+    a.sync()
+    for i in 0..a.feed.rows.len() { a.feed.rows[i].h += 10_000.0 }
+    a.main.box.set("こんにちは")
+    a.sync()
+    assert a.fonts.missing.len() > 0
+    for c in std.mem.take(mut a.fonts.missing) { a.fonts.add_wide(c, 15.0) }
+    a.measured()
+    assert a.fonts.fresh.len() == 0
+    for r in a.feed.rows { if r.kind is .Message { assert r.h >= 10_000.0 } }
+}
