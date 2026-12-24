@@ -169,3 +169,78 @@ test "a new character typed in the composer lays nothing out again" {
     assert a.fonts.fresh.len() == 0
     for r in a.feed.rows { if r.kind is .Message { assert r.h >= 10_000.0 } }
 }
+
+/// No row the next frame would draw is laid out for another width.
+fn drawn_settled(a: App) -> bool {
+    let s = a.feed.list.shown()
+    for r in s.first..std.num.min(s.end, a.feed.rows.len()) {
+        if a.feed.rows[r].kind is .Message && a.feed.rows[r].w != a.laid_w { return false }
+    }
+    true
+}
+
+test "catching up survives jumps, copies, channel switches, resizes and message changes" {
+    let rng = Lcg { s: 23 }
+    let a = lazy_app(1500, mut rng)
+    let other = a.chans[0].messages.clone()
+    for k in 0..other.len() { other[k].channel_id = "C2"; other[k].text.push(" more words in the other channel") }
+    a.chans.push(Conversation { id: "C2", name: "random", kind: .Public, loaded: true, messages: other, last_read: "99999999.0" })
+    let full = [a.chans[0].messages.clone(), a.chans[1].messages.clone()]
+    let mid: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
+    for step in 0..60u64 {
+        // Start most steps in the middle of catching up.
+        if rng.next(4) != 0 { a.w = 900.0 + rng.next(700).to_f32(); a.sync() }
+        let op = rng.next(7)
+        let ch = a.find(a.active) ?? 0
+        let n = a.chans[ch].messages.len()
+        if a.unsettled { mid[op] += 1 }
+        if op == 0 {
+            // A second width change mid-catch-up.
+            a.w = 900.0 + rng.next(700).to_f32()
+            a.sync()
+        } else if op == 1 {
+            // A big jump: the frame drawn right after must not show old-width rows.
+            let total = ui.engine.points(a.feed.list.rows.total())
+            let dy = rng.next(total.to_u64()).to_f32() - ui.engine.points(a.feed.list.offset())
+            a.update(.Scroll { thread: false, dy })
+            assert drawn_settled(a)
+            a.sync()
+        } else if op == 2 {
+            let ts = 900_000_000 + step
+            a.receive(a.active.clone(), msg("$ts.000100", ts.to_f64(), "U2", "arrived while catching up $step 漢"))
+            a.sync()
+        } else if op == 3 {
+            let k = rng.next(n)
+            a.chans[ch].messages[k].text = "edited ${"longer words ".repeat(rng.next(30))}"
+            a.dirty = true
+            a.sync()
+        } else if op == 4 {
+            let to = if a.active == "C1" { "C2" } else { "C1" }
+            let j = if to == "C1" { 0u64 } else { 1 }
+            a.update(.Open(to))
+            a.sync()
+            // Leaving a channel keeps only its latest messages; history comes back as it would load.
+            if a.chans[j].messages.len() < 1000 { a.chans[j].messages = full[j].clone(); a.dirty = true; a.sync() }
+        } else if op == 5 {
+            // Copying reads rows that may be off screen: everything is settled first.
+            a.update(.Key { pane: .Main, key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+            assert !a.unsettled
+            assert sigs(a.feed.rows) == full_relayout(mut a)
+        } else {
+            let id = a.chans[ch].messages[rng.next(n)].id.clone()
+            a.update(.Jump { id: a.active.clone(), ts: id, thread: "" })
+            assert !a.unsettled
+            a.sync()
+            assert !a.unsettled
+        }
+        assert drawn_settled(a)
+        let (lo, hi) = a.feed.near()
+        assert !a.feed.stale(a.laid_w, lo, hi)
+        if step % 6 == 5 {
+            settle(mut a)
+            assert sigs(a.feed.rows) == full_relayout(mut a)
+        }
+    }
+    // Every kind of step happened at least once in the middle of catching up.
+    for c in mid { assert c > 0 }
+}

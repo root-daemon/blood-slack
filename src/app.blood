@@ -1315,6 +1315,8 @@ pub fn App.sync(mut a: App) {
     a.relay = false
     a.fonts.fresh.clear()
     if a.jump_to != "" {
+        a.unsettled = a.feed.stale(w, 0, a.feed.rows.len())
+        a.lay_all()
         let want = a.jump_to.clone()
         let i = a.find(a.active) ?? return
         let at = a.feed.rows.find_index { r => r.kind is .Message && a.chans[i].messages[r.ix].id == want }
@@ -1326,15 +1328,30 @@ pub fn App.sync(mut a: App) {
             a.jump_to = ""
         }
     }
-    // A jump, or rows changing height, can bring rows for the old width near the screen. Each
-    // turn lays out every such row, so this ends.
+    a.unsettled = a.feed.stale(w, 0, a.feed.rows.len())
+    a.lay_near()
+}
+
+/// Lays out rows for an older width that are near the screen, wherever it has moved since the
+/// last sync, so none is drawn. Each turn lays out every such row, so this ends.
+fn App.lay_near(mut a: App) {
+    if !a.unsettled { return }
     loop {
         let (lo, hi) = a.feed.near()
-        if !a.feed.stale(w, lo, hi) { break }
-        let rows = a.make_rows(false, w, a.feed.rows.clone(), (lo, hi), 0)
+        if !a.feed.stale(a.laid_w, lo, hi) { break }
+        let rows = a.make_rows(false, a.laid_w, a.feed.rows.clone(), (lo, hi), 0)
         a.feed.put(rows)
     }
-    a.unsettled = a.feed.stale(w, 0, a.feed.rows.len())
+    a.unsettled = a.feed.stale(a.laid_w, 0, a.feed.rows.len())
+}
+
+/// Lays out every row still made for an older width. Rare and bounded: before reading text out
+/// of rows that may be off screen, or jumping to one.
+fn App.lay_all(mut a: App) {
+    if !a.unsettled { return }
+    let rows = a.make_rows(false, a.laid_w, a.feed.rows.clone(), (0, a.feed.rows.len()), 0)
+    a.feed.put(rows)
+    a.unsettled = false
 }
 
 pub fn composer_h(f: Fonts, c: Composer, width: f32) -> f32 {
@@ -1962,6 +1979,16 @@ pub fn Msg.takes_focus(m: Msg) -> bool {
 // -- Messages from the window -----------------------------------------------------------------
 
 pub fn App.update(mut a: App, move msg: Msg) {
+    // Selections and copies read rows that may be off screen; jumps land anywhere.
+    let reads = msg is .SelectFrom { .. } | .SelectTo { .. } | .Jump { .. } | .Notified(_)
+    if msg is .Key { mods, .. } { if mods.cmd { reads = true } }
+    if reads { a.lay_all() }
+    a.on_msg(move msg)
+    // Whatever moved the view, rows on screen are for the current width before the next frame.
+    a.lay_near()
+}
+
+fn App.on_msg(mut a: App, move msg: Msg) {
     match move msg {
         .Net => {}
         .Window(i) => {
