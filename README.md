@@ -44,10 +44,22 @@ Slack's public API does not allow joining a huddle in another app, typing indica
 in app messages, or reading your starred, muted and custom sidebar sections. Stars and mutes are kept
 on your Mac.
 
+## Download
+
+A prebuilt app for Apple silicon is on the
+[Releases page](https://github.com/root-daemon/blood-slack/releases/latest). It is not notarized, so
+macOS blocks it the first time. After unzipping it into `~/Applications`, clear that flag:
+
+```sh
+xattr -dr com.apple.quarantine "$HOME/Applications/Blood Slack.app"
+```
+
+Then do steps 1, 2 and 4 below; step 3 is only for building from source.
+
 ## Set up
 
-You need macOS 15 or later on Apple silicon, Xcode's command line tools and
-[Blood 0.0.21](https://github.com/anomalyco/blood).
+You need macOS 15 or later on Apple silicon. To build from source you also need Xcode's command line
+tools and [Blood 0.0.21](https://github.com/anomalyco/blood).
 
 1. Create a Slack app at https://api.slack.com/apps from `slack-app-manifest.json` and install it to
    your workspace. It only gets a user token: there is no bot, and nothing joins a channel. Your
