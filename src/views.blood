@@ -1056,7 +1056,7 @@ fn file_card(a: App, t: Theme, mut v: ui.View<Msg>, key: str, f: FileInfo, w: f3
 
 /// The editable text of a box: lines, selection and caret, plus its keys and mouse.
 fn text_area(a: App, t: Theme, mut v: ui.View<Msg>, pane: Pane, b: TextBox, hint: str, width: f32, max_lines: u64) {
-    let lines = box_lines(a.fonts, b.text, TEXT, width)
+    let lines = b.lines(a.fonts, width)
     let at = line_of(lines, b.caret)
     // Keep the caret in view when there are more lines than fit.
     let first = if lines.len() <= max_lines || at < max_lines { 0 } else { at + 1 - max_lines }
