@@ -216,3 +216,9 @@ test "addresses from IPv6-only networks are unwrapped, and nothing else is touch
     for a in ["18.161.229.87", "2a04:fa87:fffe::c000:4902", "::1", "64:ff9b::", "64:ff9b::1:2:3", "64:ff9b::xyz", "64:ff9b:1::1"] { assert unwrap_address(a) == a }
     assert unwrap_all(["64:ff9b::12a1:e557", "18.161.229.87", "10.0.0.1"]) == ["18.161.229.87", "10.0.0.1"]
 }
+
+test "a slow upload has as long to send as it has in total" {
+    let t = upload_timeout()
+    assert t.headers_ms >= t.total_ms
+    assert t.total_ms >= 3_600_000
+}
