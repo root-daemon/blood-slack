@@ -130,6 +130,34 @@ test "live events: order, duplicates, my own messages and unread counts" {
     assert a.badge == "1"
 }
 
+fn same_list(f: Feed, offset: i64) -> bool {
+    let fresh = list_of(f.rows, f.view)
+    let _ = fresh.scroll_to(offset)
+    let (x, y) = (f.list.shown(), fresh.shown())
+    f.list.offset() == fresh.offset() && x.first == y.first && x.end == y.end && x.top == y.top && x.anchor == y.anchor && f.list.view == fresh.view
+}
+
+test "a growing draft resizes the feed without laying out its rows again" {
+    let a = sample()
+    let rows = a.feed.rows.len()
+    let view = a.feed.view
+    // At the bottom: it stays at the bottom.
+    a.main.box.set("one\ntwo\nthree")
+    a.sync()
+    assert a.feed.view < view && !a.dirty && a.feed.rows.len() == rows && a.feed.stick
+    assert same_list(a.feed, ui.engine.units(total_h(a.feed.rows)))
+    // Scrolled up: the same messages stay on screen.
+    a.feed.scroll(-300.0)
+    let at = a.feed.list.offset()
+    assert !a.feed.stick
+    a.main.box.set("one")
+    a.sync()
+    assert a.feed.view == view && a.feed.list.offset() == at && same_list(a.feed, at)
+    a.main.box.set("one\ntwo\nthree\nfour")
+    a.sync()
+    assert a.feed.list.offset() == at && same_list(a.feed, at)
+}
+
 test "reactions can repeat safely" {
     let list: Vec<Reaction> = []
     react_to(mut list, "eyes", "U1", true, true)

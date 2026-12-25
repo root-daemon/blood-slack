@@ -1241,6 +1241,15 @@ fn Feed.put(mut f: Feed, move rows: Vec<Row>) {
     }
 }
 
+/// A taller or shorter list, as when the draft gains or loses a line. The rows stay as they are.
+fn Feed.set_view(mut f: Feed, view: f32) {
+    f.view = view
+    if f.list.len() != f.rows.len() { f.list = list_of(f.rows, view) }
+    else { f.list.view = ui.engine.units(view) }
+    if f.stick { let _ = f.list.scroll_to(ui.engine.units(total_h(f.rows))) }
+    else { let _ = f.list.scroll_to(f.list.offset()) }
+}
+
 pub fn Feed.scroll(mut f: Feed, dy: f32) {
     let _ = f.list.scroll_by(dy)
     f.stick = f.list.offset() + ui.engine.units(f.view + 4.0) >= ui.engine.units(total_h(f.rows))
@@ -1258,9 +1267,9 @@ pub fn App.sync(mut a: App) {
         a.dirty = true
     }
     let v = a.feed_h()
-    if v != a.feed.view { a.feed.view = v; a.dirty = true }
+    if v != a.feed.view { a.feed.set_view(v) }
     let tv = a.thread_h()
-    if tv != a.thread.view { a.thread.view = tv; a.dirty = true }
+    if tv != a.thread.view { a.thread.set_view(tv) }
     if !a.dirty || !a.fonts.ready() { return }
     a.dirty = false
     let rows = a.make_rows(false, w, a.feed.rows.clone())
