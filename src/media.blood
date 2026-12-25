@@ -17,21 +17,117 @@ fn hash_hex(s: str) -> str {
 pub fn Hub.fetch_picture(h: Hub, url: str, max_px: u32) -> Option<Picture> needs { http.Client, std.sys.Fs } {
     let private = h.is_trusted(url)
     if !private && !url.starts_with("https://") { return .None }
-    // Photos and emoji are public and small, so keep them on disk. Shared files stay in memory.
+    if private { return h.fetch_file_picture(url, max_px) }
+    // Photos and emoji are public and small, so keep them on disk.
     let dir = h.cache.clone()
     let path = "$dir/${hash_hex(url)}"
-    if !private {
-        let saved: Vec<u8> = std.sys.Fs.read(path) ?? []
-        if saved.len() > 0 { if decode_picture(saved, max_px) is .Some(p) { return .Some(p) } }
-    }
-    let bytes = h.download_bytes(url, private, MAX_IMAGE_BYTES)?
-    if !private && bytes.len() < 1_000_000 {
+    let saved: Vec<u8> = std.sys.Fs.read(path) ?? []
+    if saved.len() > 0 { if decode_picture(saved, max_px) is .Some(p) { return .Some(p) } }
+    let bytes = h.download_bytes(url, false, MAX_IMAGE_BYTES)?
+    if bytes.len() < 1_000_000 {
         try {
             std.sys.Fs.make_dir_all(dir)?
             std.sys.Fs.write(path, bytes.clone())?
         } catch { std.sys.IoError { .. } => {} }
     }
     decode_picture(bytes, max_px)
+}
+
+// -- Pictures of shared files ------------------------------------------------------------------
+//
+// Scrolling back to a photo the window has let go of, or opening the app again, would otherwise
+// download it again. They are kept in their own folder that only this user can read, as the
+// bytes Slack sent and nothing else, and the oldest go once the folder passes FILES_LIMIT.
+
+const FILES_LIMIT: u64 = 200_000_000
+/// What a clean-up leaves, so the next one is a while away.
+const FILES_KEEP: u64 = 150_000_000
+/// Larger pictures are shown but not kept.
+const FILE_PICTURE_MAX: u64 = 8_000_000
+/// About once per this many bytes saved, the folder is checked against FILES_LIMIT.
+const FILES_CHECK_EVERY: u64 = 20_000_000
+
+pub fn files_dir(cache: str) -> str { "$cache/files" }
+
+/// The whole address, so two files, or two sizes of one, never share a name.
+pub fn file_key(url: str) -> str {
+    let d = std.crypto.sha256(url)
+    let out = ""
+    for b in d { out.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    out
+}
+
+fn Hub.fetch_file_picture(h: Hub, url: str, max_px: u32) -> Option<Picture> needs { http.Client, std.sys.Fs } {
+    let dir = files_dir(h.cache)
+    let path = "$dir/${file_key(url)}"
+    if h.cache != "" { if saved_file_picture(path, max_px) is .Some(p) { return .Some(p) } }
+    let bytes = h.download_bytes(url, true, MAX_IMAGE_BYTES)?
+    let pic = decode_picture(bytes, max_px)?
+    if h.cache != "" && bytes.len() <= FILE_PICTURE_MAX {
+        save_file_picture(h.cache, path, bytes)
+        if check_due(url, bytes.len()) { trim_files(dir, FILES_LIMIT, FILES_KEEP) }
+    }
+    .Some(pic)
+}
+
+/// A saved picture, or nothing. One that is damaged or cut short is removed, so it is fetched again.
+pub fn saved_file_picture(path: str, max_px: u32) -> Option<Picture> needs { std.sys.Fs } {
+    let saved: Vec<u8> = std.sys.Fs.read(path) ?? return .None
+    if decode_picture(saved, max_px) is .Some(p) { return .Some(p) }
+    std.sys.Fs.remove(path) ?? ()
+    .None
+}
+
+/// Written under another name first, so a full disk or a crash never leaves half a picture.
+pub fn save_file_picture(cache: str, path: str, bytes: [u8]) needs { std.sys.Fs } {
+    let dir = files_dir(cache)
+    let tmp = "$path.part"
+    try {
+        if !std.sys.Fs.exists(dir)? {
+            std.sys.Fs.make_dir_all(cache)?
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+        }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .Truncate, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch { std.sys.IoError { .. } => { std.sys.Fs.remove(tmp) ?? () } }
+}
+
+/// Spread over the saves, about one check per FILES_CHECK_EVERY bytes, without keeping a count.
+pub fn check_due(url: str, len: u64) -> bool {
+    let d = std.crypto.sha256(url)
+    let n: u64 = 0
+    for k in 0..8u64 { n = (n << 8) | d[k].to_u64() }
+    n % FILES_CHECK_EVERY < len
+}
+
+/// Once the folder holds more than `limit` bytes, removes the oldest pictures until `keep` are left.
+/// Leftover halves of interrupted saves always go.
+pub fn trim_files(dir: str, limit: u64, keep: u64) needs { std.sys.Fs } {
+    let names = std.sys.Fs.list(dir) ?? return
+    let kept: Vec<(i64, u64, str)> = []
+    let total: u64 = 0
+    for e in names {
+        let path = "$dir/${e.name}"
+        if e.name.ends_with(".part") { std.sys.Fs.remove(path) ?? (); continue }
+        let s = std.sys.Fs.stat(path) ?? continue
+        total += s.len
+        kept.push((s.modified.ns, s.len, path))
+    }
+    if total <= limit { return }
+    kept.sort_by { x, y => x.0.cmp(y.0) }
+    for f in kept {
+        if total <= keep { break }
+        if (try std.sys.Fs.remove(f.2)).is_ok() { total -= f.1 }
+    }
+}
+
+/// Signing out takes the pictures of shared files with it.
+pub fn forget_files(cache: str) needs { std.sys.Fs } {
+    let dir = files_dir(cache)
+    for e in std.sys.Fs.list(dir) ?? [] { std.sys.Fs.remove("$dir/${e.name}") ?? () }
+    std.sys.Fs.remove(dir) ?? ()
 }
 
 fn Hub.download_bytes(h: Hub, url: str, private: bool, limit: u64) -> Option<Vec<u8>> needs { http.Client } {
