@@ -1,0 +1,166 @@
+namespace slack
+
+// Background-load harness: run with `BLOOD_SLACK_PERF=1 blood test -k storm --release --show-output`.
+// Replays what the window loop does per live event (is_news, apply, badge, sync, and a redraw
+// when anything changed) in a huge, busy workspace. Skipped unless BLOOD_SLACK_PERF=1.
+
+fn storm_on() -> bool needs { std.sys.Env } { (std.sys.Env.var("BLOOD_SLACK_PERF") ?? "") == "1" }
+
+fn smsg(i: u64, chan: str, user: str) -> Message {
+    Message { id: "${100000 + i * 400}.000100", ts: (100000 + i * 400).to_f64(), channel_id: chan.clone(), user_id: user.clone(), author: user.clone(), text: "message number $i with some text :thumbsup: in it", date: "Day ${i / 50}", time: "9:00 AM" }
+}
+
+/// 500 channels, `n_dms` DMs, 20k people; the open channel has 200 messages, and every other
+/// conversation has 30 from the startup backfill.
+fn busy(n_chans: u64, n_dms: u64, n_users: u64) -> App {
+    let a = App { me: "U1", now: 1_800_000_000, focused: true, active: "C1", online: true }
+    a.space = Workspace { id: "T1", name: "Team", short_name: "T", domain: "team.slack.com" }
+    a.users.insert("U1", User { id: "U1", name: "Me", handle: "me", real_name: "Me" })
+    for u in 2..n_users { a.users.insert("U$u", User { id: "U$u", name: "Person $u", handle: "person$u", real_name: "Person Number $u", title: "Engineer", avatar: "https://a.example/$u.png" }) }
+    let chans: Vec<Conversation> = []
+    for k in 0..n_chans {
+        let ms: Vec<Message> = [smsg(i, "R$k", "U${2 + i}") for i in 0..30u64]
+        chans.push(Conversation { id: "R$k", name: "room-$k", kind: .Public, members: [], loaded: true, messages: ms, last_read: "1.0", unread: if k % 4 == 0 { 3 } else { 0 } })
+    }
+    for k in 0..n_dms {
+        let ms: Vec<Message> = [smsg(i, "D$k", "U${2 + k}") for i in 0..30u64]
+        chans.push(Conversation { id: "D$k", name: "Person ${2 + k}", kind: .Dm, members: ["U1", "U${2 + k}"], loaded: true, messages: ms, last_read: "99999999.0", last_activity: (1000 + k).to_f64() })
+    }
+    let cm: Vec<Message> = [smsg(i, "C1", if i % 2 == 0 { "U2" } else { "U1" }) for i in 0..200u64]
+    chans.push(Conversation { id: "C1", name: "general", kind: .Public, loaded: true, messages: cm, last_read: "99999999.0" })
+    a.chans = chans
+    a.sort_chans()
+    for e in 0..3000u64 { a.custom.insert("custom_emoji_$e", "https://emoji.example/$e.png") }
+    for _ in 0..SLOTS * 128 { a.fonts.ascii.push(8.0) }
+    a.sync()
+    a
+}
+
+/// One turn of the window loop with a single update waiting. Returns whether it redrew.
+fn turn(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.FakeShell, move u: Update, draw_it: bool) -> bool {
+    let changed = a.is_news(u)
+    a.apply(u)
+    if changed { a.update_badge() }
+    let was_dirty = a.dirty
+    a.sync()
+    if was_dirty && !a.dirty { changed = true }
+    a.out.clear()
+    a.fx.clear()
+    if changed && draw_it { w.invalidate(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    changed
+}
+
+fn storm(label: str, mut a: App, n: u64, make: |u64| -> Update) needs { std.sys.Stdio } {
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    for k in 0..20u64 { let _ = turn(mut a, mut w, mut sh, make(k), true) }
+    // Without drawing: the app's own bookkeeping.
+    let t0 = std.perf.now_ns()
+    let redraws: u64 = 0
+    for k in 0..n { if turn(mut a, mut w, mut sh, make(k + 20), false) { redraws += 1 } }
+    let t1 = std.perf.now_ns()
+    // With a redraw for every event that asks for one.
+    let t2 = std.perf.now_ns()
+    for k in 0..n { let _ = turn(mut a, mut w, mut sh, make(k + 20 + n), true) }
+    let t3 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("STORM [$label] app ${(t1 - t0) / n / 1000} us/event, with redraws ${(t3 - t2) / n / 1000} us/event, redraws $redraws/$n")
+}
+
+/// The window loop as it runs: about 60 turns a second (wakes are spaced 16 ms apart), each
+/// taking every event that arrived since the last and redrawing once if any of them was news.
+fn loop_second(label: str, mut a: App, rate: u64, make: |u64| -> Update) needs { std.sys.Stdio } {
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let per = std.num.max(rate / 60, 1)
+    let turns = if rate >= 60 { 60u64 } else { rate }
+    let secs: u64 = 3
+    let redraws: u64 = 0
+    let k: u64 = 0
+    let t0 = std.perf.now_ns()
+    for _ in 0..turns * secs {
+        let changed = false
+        for _ in 0..per {
+            let u = make(k)
+            k += 1
+            if a.is_news(u) { changed = true }
+            a.apply(u)
+        }
+        if changed { a.update_badge() }
+        let was_dirty = a.dirty
+        a.sync()
+        if was_dirty && !a.dirty { changed = true }
+        a.out.clear()
+        a.fx.clear()
+        if changed { redraws += 1; w.invalidate(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    }
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("LOOP [$label] $rate ev/s: ${(t1 - t0) / secs / 1000} us CPU per second, ${redraws / secs} redraws/s")
+}
+
+/// A busy org's background: plain messages in unread channels, thread replies, reactions and
+/// edits, none of them in the open channel and none mentioning me.
+fn busy_event(k: u64) -> Update {
+    let ch = "R${(k * 4) % 500}"
+    match k % 4 {
+        0 => .Received { id: ch.clone(), message: smsg(20000 + k, ch, "U9") }
+        1 => { let m = smsg(40000 + k, ch, "U9"); m.parent_id = "100000.000100"; .Received { id: ch, message: m } }
+        2 => .ReactionChanged { id: ch, ts: "100400.000100", kind: "eyes", user: "U${7 + k % 50}", added: (k / 4) % 2 == 0 }
+        _ => .Changed { id: ch.clone(), message: smsg(k % 30, ch, "U${2 + k % 30}") }
+    }
+}
+
+test "storm loop" { provide { std.sys.Host } { if storm_on() { storm_loop() } } }
+fn storm_loop() needs { std.sys.Stdio } {
+    let a = busy(500, 1500, 20000)
+    for r in [20u64, 60, 300, 1000] { loop_second("busy org mix", mut a, r, busy_event) }
+    for r in [60u64, 300] { loop_second("reactions only", mut a, r, { k => .ReactionChanged { id: "R${(k * 4) % 500}", ts: "100400.000100", kind: "eyes", user: "U7", added: k % 2 == 0 } }) }
+}
+
+test "storm huge" { provide { std.sys.Host } { if storm_on() { storm_huge() } } }
+fn storm_huge() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let a = busy(500, 1500, 20000)
+    std.sys.Stdio.eprintln("STORM conversations ${a.chans.len()}, users ${a.users.len()}")
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let t0 = std.perf.now_ns()
+    for _ in 0..50u64 { a.frame += 1; w.invalidate(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("STORM bare frame ${(t1 - t0) / 50 / 1000} us")
+
+    storm("message, unopened channel already unread", mut a, 400, { k => .Received { id: "R${(k % 125) * 4}", message: smsg(1000 + k, "R${(k % 125) * 4}", "U5") } })
+    storm("message, unopened channel", mut a, 400, { k => .Received { id: "R${(k % 500)}", message: smsg(5000 + k, "R${k % 500}", "U5") } })
+    storm("message, DM", mut a, 400, { k => .Received { id: "D${k % 1500}", message: smsg(9000 + k, "D${k % 1500}", "U${2 + k % 1500}") } })
+    storm("reaction, unopened channel", mut a, 400, { k => .ReactionChanged { id: "R${k % 500}", ts: "${100000 + (k % 30) * 400}.000100", kind: "eyes", user: "U7", added: k % 2 == 0 } })
+    storm("edit, unopened channel", mut a, 400, { k => .Changed { id: "R${k % 500}", message: smsg(k % 30, "R${k % 500}", "U${2 + k % 30}") } })
+    storm("user_change (status)", mut a, 400, { k => .Users([User { id: "U${100 + k}", name: "Person ${100 + k}", handle: "person${100 + k}", real_name: "Person Number ${100 + k}", status_text: "lunch $k" }]) })
+    storm("presence", mut a, 400, { k => .Presence { user: "U${5000 + k}", online: k % 2 == 0 } })
+    let em: Map<str, str> = Map.new()
+    for e in 0..3000u64 { em.insert("custom_emoji_$e", "https://emoji.example/$e.png") }
+    storm("emoji_changed (whole list)", mut a, 50, { k => .CustomEmoji(em.clone()) })
+
+    // Saving: what one focus change costs on the main thread.
+    let t4 = std.perf.now_ns()
+    let bytes: u64 = 0
+    for _ in 0..5u64 { bytes = std.json.encode(a.snapshot()).len() }
+    let t5 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("STORM snapshot encode ${(t5 - t4) / 5 / 1000} us, $bytes bytes")
+    let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/blood-slack-storm-perf"
+    let s = a.snapshot()
+    let t10 = std.perf.now_ns()
+    for _ in 0..5u64 { save_snapshot(dir, s) }
+    let t11 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("STORM snapshot encode + write ${(t11 - t10) / 5 / 1000} us")
+    forget_saved(dir)
+    std.sys.Fs.remove(dir) ?? ()
+    let t6 = std.perf.now_ns()
+    for _ in 0..20u64 { a.update_badge() }
+    let t7 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("STORM update_badge ${(t7 - t6) / 20 / 1000} us")
+    let t8 = std.perf.now_ns()
+    for _ in 0..20u64 { a.sort_chans() }
+    let t9 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("STORM sort_chans ${(t9 - t8) / 20 / 1000} us")
+}

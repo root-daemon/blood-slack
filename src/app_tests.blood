@@ -297,3 +297,54 @@ test "long lists stop at their ends and old settings still load" {
     assert token_in("app: xapp-1-A123-456-abcdef\nxoxp-111-222-333-abc", "xoxp-") == "xoxp-111-222-333-abc"
     assert token_in("xoxb-111-222-333-abc", "xoxp-") == ""
 }
+
+test "live events in channels that are not open cost no redraw unless the sidebar changes" {
+    let a = sample()
+    a.sync()
+    let other = msg("5000.000100", 5000.0, "U2", "hello")
+    // C2 is already unread: one more plain message changes nothing on screen.
+    assert !a.is_news(.Received { id: "C2", message: other.clone() })
+    let mention = other.clone()
+    mention.mentions_me = true
+    assert a.is_news(.Received { id: "C2", message: mention })
+    let mine = msg("5001.000100", 5001.0, "U1", "from my phone")
+    assert a.is_news(.Received { id: "C2", message: mine })
+    // A thread reply elsewhere is not drawn either.
+    let reply = other.clone()
+    reply.parent_id = "1000.000100"
+    assert !a.is_news(.Received { id: "C2", message: reply })
+    // Read channels turn bold, DMs show a count, the open channel shows the message.
+    a.chans[1].unread = 0
+    assert a.is_news(.Received { id: "C2", message: other.clone() })
+    a.chans[1].unread = 2
+    assert a.is_news(.Received { id: "D1", message: other.clone() })
+    assert a.is_news(.Received { id: "C1", message: other.clone() })
+    // The switcher shows how many are new, and the DMs tab shows previews.
+    a.popup = .Switcher
+    assert a.is_news(.Received { id: "C2", message: other.clone() })
+    a.popup = .None
+    a.dm_tab = true
+    assert a.is_news(.Received { id: "C2", message: other.clone() })
+    a.dm_tab = false
+    // Reactions, edits and deletions only show in the open channel.
+    assert !a.is_news(.ReactionChanged { id: "C2", ts: "1.0", kind: "eyes", user: "U2", added: true })
+    assert a.is_news(.ReactionChanged { id: "C1", ts: "1.0", kind: "eyes", user: "U2", added: true })
+    assert !a.is_news(.Changed { id: "C2", message: other.clone() })
+    assert !a.is_news(.Deleted { id: "C2", ts: "5000.000100" })
+    assert a.is_news(.Deleted { id: "C1", ts: "1000.000100" })
+    // Edits elsewhere leave the open channel's rows alone, but the message itself is changed.
+    a.chans[1].messages = [other.clone()]
+    let edited = other.clone()
+    edited.text = "hello again"
+    a.apply(.Changed { id: "C2", message: edited })
+    assert !a.dirty && a.chans[1].messages[0].text == "hello again"
+    a.apply(.Deleted { id: "C2", ts: "5000.000100" })
+    assert !a.dirty && a.chans[1].messages.len() == 0
+    let first = a.chans[0].messages[0].clone()
+    first.text = "changed here"
+    a.apply(.Changed { id: "C1", message: first })
+    assert a.dirty
+    // The plain message still counts, so the number is right when it does show.
+    a.apply(.Received { id: "C2", message: other })
+    assert a.chans[1].unread == 3
+}

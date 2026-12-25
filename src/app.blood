@@ -427,8 +427,22 @@ pub fn App.is_news(a: App, u: Update) -> bool {
             if !counted || id == a.active || a.dm_tab { return true }
             if a.find(id) is .Some(i) { a.chans[i].unread != unread } else { false }
         }
+        // Messages of other channels are not drawn, except as previews on the DMs tab.
+        .ReactionChanged { id, .. } | .Changed { id, .. } | .Deleted { id, .. } => id == a.active || a.dm_tab
+        .Received { id, message } => a.received_shows(id, message)
         _ => true
     }
+}
+
+/// False for a message that leaves the window as it was: one more in a channel that is not open,
+/// is already unread and does not mention me. The sidebar shows only whether a channel is unread
+/// and its mention count; the channel switcher shows the count, so it counts while open.
+fn App.received_shows(a: App, id: str, m: Message) -> bool {
+    if id == a.active || a.dm_tab || !(a.popup is .None) || m.user_id == a.me || m.mentions_me { return true }
+    let i = a.find(id) ?? return false
+    let c = a.chans[i]
+    if m.parent_id != "" { return false }
+    c.kind.is_dm() || c.unread == 0
 }
 
 pub fn App.apply(mut a: App, move u: Update) {
@@ -519,7 +533,8 @@ pub fn App.apply(mut a: App, move u: Update) {
         .Changed { id, message } => {
             if a.find(id) is .Some(i) { replace_in(mut a.chans[i].messages, message) }
             replace_in(mut a.replies, message)
-            a.dirty = true
+            // Replies belong to the open channel, so other channels need no new rows.
+            if id == a.active { a.dirty = true }
         }
         .Deleted { id, ts } => {
             if a.find(id) is .Some(i) { drop_message(mut a.chans[i].messages, ts) }
@@ -531,7 +546,7 @@ pub fn App.apply(mut a: App, move u: Update) {
                     for m in mut a.chans[i].messages { if m.id == parent && m.reply_count > 0 { m.reply_count -= 1 } }
                 }
             }
-            a.dirty = true
+            if id == a.active { a.dirty = true }
         }
         .Sent { id, temp_id, message } => {
             if a.find(id) is .Some(i) { drop_message(mut a.chans[i].messages, temp_id) }
