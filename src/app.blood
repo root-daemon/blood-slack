@@ -1366,6 +1366,7 @@ fn App.patch_rows(mut a: App, width: f32) -> bool {
     let stop = if end_old < n_old { first_row_of(a.feed.rows, end_old) } else if a.chans[i].has_newer { total - 1 } else { total }
     let known: Map<u64, u64> = Map.new()
     for r in at..stop { known.insert(a.feed.rows[r].key, r) }
+    let span_keys: Vec<u64> = [a.feed.rows[r].key for r in at..stop]
     let old = std.mem.take(mut a.feed.rows)
     let made: Vec<Row> = []
     let prev: Option<u64> = if from > 0 { .Some(from - 1) } else { .None }
@@ -1377,6 +1378,8 @@ fn App.patch_rows(mut a: App, width: f32) -> bool {
         if s && !shown { new_at = .Some(k) }
     }
     a.feed.rows = old
+    // Rows taken for reuse left blanks; `splice` needs their keys to keep what is on screen.
+    for r in at..stop { a.feed.rows[r].key = span_keys[r - at] }
     a.feed.new_at = new_at
     // Keep the ids and times in step with the rows.
     if end == end_old {

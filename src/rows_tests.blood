@@ -168,3 +168,26 @@ test "a change no one noted is caught and every row made again" {
     a.sync()
     assert rows_differ(mut a) == "" && a.touched.len() == 0
 }
+
+test "a change on screen while scrolled up keeps what is being read in place" {
+    let a = sample()
+    let i = a.find("C1") ?? 0
+    a.update(.Scroll { thread: false, dy: -900.0 })
+    a.sync()
+    assert !a.feed.stick
+    // The top message on screen and one further down get reactions before the next frame; the
+    // message between them must stay where it is.
+    let top = a.feed.list.anchor.row
+    let r = top
+    while !(a.feed.rows[r].kind is .Message) { r += 1 }
+    let next = r + 1
+    while !(a.feed.rows[next].kind is .Message) { next += 1 }
+    let id = a.chans[i].messages[a.feed.rows[next].ix].id.clone()
+    let y = a.feed.list.rows.top(next) - a.feed.list.offset()
+    a.set_reaction("C1", a.chans[i].messages[a.feed.rows[r].ix].id.clone(), "tada", "U2", true)
+    a.set_reaction("C1", a.chans[i].messages[a.feed.rows[next].ix + 3].id.clone(), "tada", "U2", true)
+    a.sync()
+    let at = a.feed.rows.find_index({ x => x.kind is .Message && a.chans[i].messages[x.ix].id == id }) ?? 0
+    assert a.feed.list.rows.top(at) - a.feed.list.offset() == y
+    assert rows_differ(mut a) == ""
+}
