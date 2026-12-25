@@ -689,7 +689,9 @@ fn feed(a: App, t: Theme, mut v: ui.View<Msg>, f: Feed, thread: bool) {
                 for r in at.first..at.end {
                     let top: f32 = if r == 0 { 8.0 } else { 0.0 }
                     let end: f32 = if r + 1 == f.rows.len() { 8.0 } else { 0.0 }
-                    row_view(a, t, mut v, f.rows[r], r, thread, top, end)
+                    // The stretch of this row inside the window, so long blocks draw only those lines.
+                    let above = ui.engine.points(f.list.offset() - f.list.rows.top(r))
+                    row_view(a, t, mut v, f.rows[r], r, thread, top, end, (above, above + f.view))
                 }
             }
         }
@@ -705,7 +707,7 @@ fn center_note(mut v: ui.View<Msg>, r: u64, h: f32, text: str, color: ui.Color) 
     v.row_at("n", r, ui.Box { h: .Fixed(h), align: .Center, justify: .Center }) { mut v => say(mut v, "l", text, 13.0, REG, color) }
 }
 
-fn row_view(a: App, t: Theme, mut v: ui.View<Msg>, row: Row, r: u64, thread: bool, top: f32, end: f32) {
+fn row_view(a: App, t: Theme, mut v: ui.View<Msg>, row: Row, r: u64, thread: bool, top: f32, end: f32, seen: (f32, f32)) {
     let h = row.h + top + end
     match row.kind {
         .Older => center_note(mut v, r, h, "Loading earlier messages…", t.muted)
@@ -740,7 +742,7 @@ fn row_view(a: App, t: Theme, mut v: ui.View<Msg>, row: Row, r: u64, thread: boo
             let i = a.find(a.active) ?? return
             let n = if thread { a.replies.len() } else { a.chans[i].messages.len() }
             if row.ix >= n { gap(mut v, "x$r", 1.0, h); return }
-            message_view(a, t, mut v, if thread { a.replies[row.ix] } else { a.chans[i].messages[row.ix] }, row, r, thread, top, end)
+            message_view(a, t, mut v, if thread { a.replies[row.ix] } else { a.chans[i].messages[row.ix] }, row, r, thread, top, end, seen)
         }
     }
 }
@@ -760,7 +762,7 @@ fn intro(a: App, t: Theme, mut v: ui.View<Msg>, r: u64, h: f32, top: f32) {
     }
 }
 
-fn message_view(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, row: Row, r: u64, thread: bool, top: f32, end: f32) {
+fn message_view(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, row: Row, r: u64, thread: bool, top: f32, end: f32, seen: (f32, f32)) {
     let hovered = v.hover_within(v.id_at("m", r))
     let flash = a.flash == m.id
     let bg: Option<ui.Color> = if flash { .Some(tint(t.bg, 0xF2C744, 0.2)) } else if hovered { .Some(t.surface) } else if m.mentions_me && !thread && !m.notice { .Some(tint(t.bg, 0xF2C744, 0.07)) } else { .None }
@@ -782,14 +784,17 @@ fn message_view(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, row: Row, r: 
                 }
             }
             v.col("b", ui.Box { w: .Fill }) { mut v =>
+                let y = top + edge
                 for k in 0..row.parts.len() {
                     if k > 0 && row.parts[k].gap > 0.0 {
                         // The colour bar of an attachment runs through the gaps between its parts.
                         let joined = row.parts[k].bar == row.parts[k - 1].bar
                         if joined && row.parts[k].bar is .Some(c) { v.rect("g$k", ui.Box { w: .Fixed(4.0), h: .Fixed(row.parts[k].gap), style: v.style(ui.Style { bg: .Some(rgb(c)) }) }) }
                         else { gap(mut v, "g$k", 1.0, row.parts[k].gap) }
+                        y += row.parts[k].gap
                     }
-                    part_view(a, t, mut v, m, row.parts[k], k, thread)
+                    part_view(a, t, mut v, m, row.parts[k], k, thread, (seen.0 - y, seen.1 - y))
+                    y += row.parts[k].h
                 }
             }
             let menu = m.is_sent() && !m.notice
@@ -846,8 +851,26 @@ fn glow(a: App, t: Theme, mut v: ui.View<Msg>, l: Line, part: u64, i: u64, picke
     }
 }
 
-fn lines_view(a: App, t: Theme, mut v: ui.View<Msg>, lines: Vec<Line>, h: f32, jumbo: bool, part: u64, picked: (u64, u64)) {
-    for i in 0..lines.len() {
+/// Everywhere: for text drawn outside the message list.
+fn whole() -> (f32, f32) { (-1.0e30, 1.0e30) }
+
+/// The lines of a block, line `i` drawn at `pad + i * h`, that come within a few lines of `seen`.
+fn shown_lines(n: u64, h: f32, pad: f32, seen: (f32, f32)) -> (u64, u64) {
+    let lo_y = seen.0 - pad - 4.0 * h
+    let hi_y = seen.1 - pad + 4.0 * h
+    let all = n.to_f32() * h
+    let lo: u64 = if lo_y <= 0.0 { 0 } else if lo_y >= all { n } else { (lo_y / h).to_u64() }
+    let hi: u64 = if hi_y <= 0.0 { 0 } else if hi_y >= all { n } else { std.num.min((hi_y / h).to_u64() + 1, n) }
+    (lo, std.num.max(lo, hi))
+}
+
+/// Room for the lines that are not drawn, so the drawn ones keep their places.
+fn skipped(mut v: ui.View<Msg>, lines: u64, h: f32) { if lines > 0 { gap(mut v, "above", 1.0, lines.to_f32() * h) } }
+
+fn lines_view(a: App, t: Theme, mut v: ui.View<Msg>, lines: Vec<Line>, h: f32, jumbo: bool, part: u64, picked: (u64, u64), seen: (f32, f32)) {
+    let (lo, hi) = shown_lines(lines.len(), h, 0.0, seen)
+    skipped(mut v, lo, h)
+    for i in lo..hi {
         v.stack_ix(i, ui.Box { h: .Fixed(h) }) { mut v =>
             glow(a, t, mut v, lines[i], part, i, picked)
             line_view(a, t, mut v, lines[i], jumbo)
@@ -892,10 +915,10 @@ fn line_view(a: App, t: Theme, mut v: ui.View<Msg>, l: Line, jumbo: bool) {
     }
 }
 
-fn part_view(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64, thread: bool) {
+fn part_view(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64, thread: bool, seen: (f32, f32)) {
     v.row_at("p", k, ui.Box { h: .Fixed(p.h), gap: 10.0 }) { mut v =>
         if p.bar is .Some(c) { v.rect("bar", ui.Box { w: .Fixed(4.0), h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(c)) }) }) }
-        part_body(a, t, mut v, m, p, k, thread)
+        part_body(a, t, mut v, m, p, k, thread, seen)
     }
 }
 
@@ -912,7 +935,7 @@ fn image_box(a: App, t: Theme, mut v: ui.View<Msg>, key: str, url: str, w: f32, 
     if move msg is .Some(x) { v.on_click(x) }
 }
 
-fn part_body(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64, thread: bool) {
+fn part_body(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64, thread: bool, seen: (f32, f32)) {
     let picked: (u64, u64) = if a.selection.on(m.id, thread) { a.selection.range() } else { (0, 0) }
     match p.kind {
         .Author => {
@@ -930,12 +953,14 @@ fn part_body(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64,
         }
         .Text { lines, quote, jumbo } => {
             if quote { v.rect("q", ui.Box { w: .Fixed(4.0), h: .Fill, style: v.style(ui.Style { radius: 2.0, bg: .Some(t.border) }) }) }
-            v.col("t", ui.Box { w: .Fill }) { mut v => lines_view(a, t, mut v, lines, if jumbo { 40.0 } else { LINE_H }, jumbo, k, picked) }
+            v.col("t", ui.Box { w: .Fill }) { mut v => lines_view(a, t, mut v, lines, if jumbo { 40.0 } else { LINE_H }, jumbo, k, picked, seen) }
         }
         .Code { lines } => {
             let st = v.style(ui.Style { radius: 6.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), clip_children: true })
             v.col("c", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0), style: st }) { mut v =>
-                for i in 0..lines.len() {
+                let (lo, hi) = shown_lines(lines.len(), 19.0, 8.0, seen)
+                skipped(mut v, lo, 19.0)
+                for i in lo..hi {
                     v.stack_ix(i, ui.Box { h: .Fixed(19.0) }) { mut v =>
                         glow(a, t, mut v, lines[i], k, i, picked)
                         v.row("t", ui.Box { h: .Fill, align: .Center }) { mut v => for r in lines[i].runs { say(mut v, "t", r.text, 13.0, ui.FACE_MONO, t.text) } }
@@ -954,7 +979,7 @@ fn part_body(a: App, t: Theme, mut v: ui.View<Msg>, m: Message, p: Part, k: u64,
         }
         .Huddle => { if m.huddle is .Some(h) { huddle_card(a, t, mut v, h, m.channel_id) } }
         .AttHead(text) => say(mut v, "h", text, 13.0, SEMI, t.text)
-        .AttTitle { lines } => { v.col("t", ui.Box { w: .Fill }) { mut v => lines_view(a, t, mut v, lines, 20.0, false, k, picked) } }
+        .AttTitle { lines } => { v.col("t", ui.Box { w: .Fill }) { mut v => lines_view(a, t, mut v, lines, 20.0, false, k, picked, seen) } }
         .Picture { url, w, h, file } => {
             image_box(a, t, mut v, "p", url, w, h, if file >= 0 { Option.Some(Msg.File(m.files[file.to_u64()].clone())) } else { .None })
         }
@@ -1221,7 +1246,7 @@ fn rich_text_block(a: App, t: Theme, mut v: ui.View<Msg>, text: str, width: f32)
     let parts: Vec<Part> = []
     text_parts(a.fonts, text, a.custom, width, .None, mut parts)
     let none = Message { id: "x" }
-    for k in 0..parts.len() { part_view(a, t, mut v, none, parts[k], k, false) }
+    for k in 0..parts.len() { part_view(a, t, mut v, none, parts[k], k, false, whole()) }
 }
 
 fn details(a: App, t: Theme, mut v: ui.View<Msg>, tab: Tab) {
