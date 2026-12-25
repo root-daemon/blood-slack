@@ -537,7 +537,7 @@ fn Hub.upload(h: Hub, files: Vec<Upload>, m: Outgoing) needs { Net } fails { Api
         let id = jstr(v, "file_id")
         if url == "" || id == "" { fail .Net { text: "Slack did not accept $name" } }
         try {
-            let req = http.ClientRequest.post(url).with_bytes_body(data).with_timeout(http.ClientTimeout { total_ms: 3_600_000 })
+            let req = http.ClientRequest.post(url).with_bytes_body(data).with_timeout(upload_timeout())
             let _ = http.Client.execute(req.with_header("content-type", "application/octet-stream")?)?.filter_status_ok()?
         } catch { _ => fail .Net { text: "$name was not sent" } }
         done.push("{\"id\":${q(id)},\"title\":${q(name)}}")
@@ -546,6 +546,10 @@ fn Hub.upload(h: Hub, files: Vec<Upload>, m: Outgoing) needs { Net } fails { Api
     h.do_post("files.completeUploadExternal", "{\"files\":[${std.text.join(done, ",")}],\"channel_id\":${q(m.channel_id)}$comment${thread_part(m.parent_id)}}")?
     h.emit(.Info("Uploaded"))
 }
+
+/// Sending the file counts toward the wait for Slack's answer, so that wait has to be as long as the
+/// whole upload. With the 30 s default, a file that takes longer to send (4 MB at 1 Mbit/s) fails.
+pub fn upload_timeout() -> http.ClientTimeout { http.ClientTimeout { headers_ms: 3_600_000, total_ms: 3_600_000 } }
 
 fn Hub.react(h: Hub, id: str, ts: str, name: str, add: bool) needs { Net } fails { ApiError } {
     let failed: Option<ApiError> = .None
