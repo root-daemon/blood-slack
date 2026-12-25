@@ -1,0 +1,105 @@
+namespace slack
+
+// Long busy session: run with `BLOOD_SLACK_PERF=1 blood test -k session --release --show-output`.
+// Replays hours of live traffic across 500 channels and reports what grows. Skipped otherwise.
+// BLOOD_SLACK_SESSION_HOURS sets the simulated length (default 8).
+
+fn session_on() -> bool needs { std.sys.Env } { (std.sys.Env.var("BLOOD_SLACK_PERF") ?? "") == "1" }
+
+fn lmsg(id_secs: u64, chan: str, user: str, i: u64) -> Message {
+    Message { id: "$id_secs.000100", ts: id_secs.to_f64(), channel_id: chan.clone(), user_id: user.clone(), author: "Person $user", initials: "P", text: "message number $i with some text :thumbsup: in it, about the right length for chat", date: "Day ${id_secs / 86400}", time: "9:00 AM" }
+}
+
+fn session_app() -> App {
+    let a = App { me: "U1", now: 1_800_000_000, focused: true, active: "C1", online: true }
+    a.space = Workspace { id: "T1", name: "Team", short_name: "T", domain: "team.slack.com" }
+    a.users.insert("U1", User { id: "U1", name: "Me", handle: "me", real_name: "Me" })
+    for u in 2..20000u64 { a.users.insert("U$u", User { id: "U$u", name: "Person $u", handle: "person$u", real_name: "Person Number $u", title: "Engineer", avatar: "https://a.example/$u.png" }) }
+    let chans: Vec<Conversation> = []
+    for k in 0..500u64 {
+        chans.push(Conversation { id: "R$k", name: "room-$k", kind: .Public, loaded: true, messages: [lmsg(1_700_000_000 + i * 100 + k, "R$k", "U${2 + i}", i) for i in 0..30u64], last_read: "1.0" })
+    }
+    for k in 0..300u64 {
+        chans.push(Conversation { id: "D$k", name: "Person ${2 + k}", kind: .Dm, members: ["U1", "U${2 + k}"], loaded: true, messages: [lmsg(1_700_000_000 + i * 100 + k, "D$k", "U${2 + k}", i) for i in 0..30u64], last_read: "99999999999.0", last_activity: (1000 + k).to_f64() })
+    }
+    chans.push(Conversation { id: "C1", name: "general", kind: .Public, loaded: true, messages: [lmsg(1_700_000_000 + i * 100, "C1", "U2", i) for i in 0..200u64], last_read: "99999999999.0" })
+    a.chans = chans
+    a.sort_chans()
+    for _ in 0..SLOTS * 128 { a.fonts.ascii.push(8.0) }
+    a.sync()
+    a
+}
+
+/// Event `k` of a busy org: new messages, thread replies, reactions and edits across 500 channels.
+fn session_event(k: u64) -> Update {
+    let ch = "R${(k * 7) % 500}"
+    let secs = 1_750_000_000 + k
+    match k % 4 {
+        0 => .Received { id: ch.clone(), message: lmsg(secs, ch, "U${2 + k % 5000}", k) }
+        1 => { let m = lmsg(secs, ch, "U${2 + k % 5000}", k); m.parent_id = "${1_750_000_000 + k - 1}.000100"; .Received { id: ch, message: m } }
+        2 => .ReactionChanged { id: ch, ts: "${1_750_000_000 + k - 2}.000100", kind: "eyes", user: "U${7 + k % 50}", added: true }
+        _ => .Changed { id: ch.clone(), message: lmsg(secs - 3, ch, "U${2 + k % 5000}", k) }
+    }
+}
+
+fn mb(b: u64) -> u64 { b / 1_000_000 }
+
+fn session_report(label: str, mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.FakeShell, dir: str) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } {
+    let total: u64 = 0
+    let most: u64 = 0
+    for c in a.chans { total += c.messages.len(); if c.messages.len() > most { most = c.messages.len() } }
+    let rss = std.perf.rss_bytes() ?? 0
+    // One live event's bookkeeping now.
+    let e0 = std.perf.now_ns()
+    let probe: u64 = 2000
+    for j in 0..probe { let k = 4_000_000_000 + j; let u = session_event(k); let _ = a.is_news(u); a.apply(u); a.update_badge(); a.sync(); a.out.clear(); a.fx.clear() }
+    let e1 = std.perf.now_ns()
+    // Idle frame.
+    let f0 = std.perf.now_ns()
+    for _ in 0..30u64 { a.frame += 1; w.invalidate(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    let f1 = std.perf.now_ns()
+    // Save on focus loss.
+    let s0 = std.perf.now_ns()
+    let snap = a.snapshot()
+    let bytes = std.json.encode(snap).len()
+    save_snapshot(dir, snap)
+    let s1 = std.perf.now_ns()
+    // Opening the busiest background channel.
+    let o0 = std.perf.now_ns()
+    a.select("R0"); a.sync(); w.invalidate(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let o1 = std.perf.now_ns()
+    let opened = a.chans[a.find("R0") ?? 0].messages.len()
+    a.select("C1"); a.sync(); w.invalidate(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    std.sys.Stdio.eprintln("SESSION [$label] rss ${mb(rss)} MB | messages $total (max/channel $most) | event ${(e1 - e0) / probe / 1000} us | idle frame ${(f1 - f0) / 30 / 1000} us | save ${(s1 - s0) / 1000} us, $bytes bytes | open R0 (${opened} msgs) ${(o1 - o0) / 1000} us")
+}
+
+test "session long" { provide { std.sys.Host } { if session_on() { session_long() } } }
+fn session_long() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let hours = std.text.parse_u64(std.sys.Env.var("BLOOD_SLACK_SESSION_HOURS") ?? "8") ?? 8
+    let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/blood-slack-session-perf"
+    let a = session_app()
+    let w = ui.Scene.open<Msg>(8192, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    session_report("0 h", mut a, mut w, mut sh, dir)
+    let per_hour: u64 = 60 * 3600
+    let k: u64 = 0
+    for h in 0..hours {
+        let t0 = std.perf.now_ns()
+        for _ in 0..per_hour {
+            let u = session_event(k)
+            k += 1
+            let _ = a.is_news(u)
+            a.apply(u)
+            // The window loop syncs about 60 times a second, batching events.
+            if k % 1 == 0 { a.sync() }
+            a.out.clear()
+            a.fx.clear()
+        }
+        let t1 = std.perf.now_ns()
+        std.sys.Stdio.eprintln("SESSION hour ${h + 1}: ${(t1 - t0) / per_hour / 1000} us/event avg")
+        if (h + 1) % 2 == 0 || h + 1 == hours { session_report("${h + 1} h", mut a, mut w, mut sh, dir) }
+    }
+    forget_saved(dir)
+    std.sys.Fs.remove(dir) ?? ()
+}
