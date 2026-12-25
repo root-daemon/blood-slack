@@ -130,6 +130,18 @@ test "live events: order, duplicates, my own messages and unread counts" {
     assert a.badge == "1"
 }
 
+test "closed conversations keep only their latest messages while live traffic arrives" {
+    let a = sample()
+    for i in 0..200u64 { a.receive("C2", msg("${5000 + i}.000100", (5000 + i).to_f64(), "U2", "busy $i")) }
+    let c = a.find("C2") ?? 0
+    assert a.chans[c].messages.len() == KEEP_CLOSED && a.chans[c].has_older
+    assert a.chans[c].messages[KEEP_CLOSED - 1].id == "5199.000100"
+    assert a.chans[c].unread == 202
+    // The open channel keeps everything.
+    for i in 0..100u64 { a.receive("C1", msg("${90000 + i}.000100", (90000 + i).to_f64(), "U2", "here $i")) }
+    assert a.chans[a.find("C1") ?? 0].messages.len() == 160
+}
+
 test "reactions can repeat safely" {
     let list: Vec<Reaction> = []
     react_to(mut list, "eyes", "U1", true, true)
