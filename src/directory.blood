@@ -11,6 +11,8 @@ pub struct Dir {
     groups: Map<str, Group> = Map.new()
     /// Every conversation already handed to the UI, including DMs.
     known: Set<str> = Set.new()
+    /// The conversation whose opening failed for want of a network, to ask for again.
+    missed_open: str = ""
 }
 
 pub fn Dir.user_name(d: Dir, id: view str) -> str {

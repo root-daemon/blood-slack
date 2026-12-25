@@ -216,3 +216,66 @@ test "addresses from IPv6-only networks are unwrapped, and nothing else is touch
     for a in ["18.161.229.87", "2a04:fa87:fffe::c000:4902", "::1", "64:ff9b::", "64:ff9b::1:2:3", "64:ff9b::xyz", "64:ff9b:1::1"] { assert unwrap_address(a) == a }
     assert unwrap_all(["64:ff9b::12a1:e557", "18.161.229.87", "10.0.0.1"]) == ["18.161.229.87", "10.0.0.1"]
 }
+
+test "a network change cuts one retry wait short and starts the backoff over" {
+    // No change: the waits double as before.
+    let waits: Vec<i64> = []
+    let wait: i64 = 2
+    for _ in 0..7u64 { waits.push(wait); wait = sync_wait(wait, false) }
+    assert waits == [2, 4, 8, 16, 32, 60, 60]
+    // Each change wakes one wait only.
+    let s: u64 = 1_000_000_000
+    let w = Wake { seen: 3 }
+    assert !w.due(3, s)
+    assert w.due(4, s)
+    assert !w.due(4, 2 * s)
+    // A change in the middle starts over, then the doubling goes on.
+    wait = 60
+    wait = sync_wait(wait, w.due(5, 40 * s))
+    assert wait == 2
+    wait = sync_wait(wait, w.due(5, 41 * s))
+    assert wait == 4
+    assert live_failures(5, false) == 5 && live_failures(5, true) == 0
+    // A flapping network wakes a wait at most every 30 seconds.
+    assert !w.due(6, 45 * s) && !w.due(7, 69 * s)
+    assert w.due(8, 71 * s)
+}
+
+test "waiting retries go at once after a network change, and wait in full otherwise" {
+    provide { std.sys.Clock.Live } {
+        let w = Wake { seen: 7 }
+        let t0 = std.sys.Clock.now()
+        assert !nap_with(300, mut w, { => 7 })
+        assert std.sys.Clock.now() - t0 >= 300_000_000
+        let t1 = std.sys.Clock.now()
+        assert nap_with(60_000, mut w, { => 8 })
+        assert w.seen == 8 && std.sys.Clock.now() - t1 < 100_000_000
+    }
+}
+
+test "a conversation that could not be opened offline is asked for again once" {
+    let dir = std.sync.Mutex.new(Dir {})
+    let jobs = std.sync.Channel.new<Cmd>(0)
+    let pictures = std.sync.Channel.new<Cmd>(0)
+    let slow = std.sync.Channel.new<Cmd>(0)
+    let updates = std.sync.Channel.new<Update>(0)
+    let h = Hub { dir, jobs, pictures, slow, updates, base: "http://127.0.0.1:9", user_token: "xoxp-test-token-1234", app_token: "", folder: "", cache: "", downloads: "" }
+    h.open_missed()
+    assert h.jobs.len() == 0
+    // Nothing listens there, as when the network is down.
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, Bell, NetWatch, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        assert (try { h.load_channel("C7")?; false } catch { _ => true })
+    }
+    assert h.dir.with { d => d.missed_open == "C7" }
+    h.open_missed()
+    h.open_missed()
+    assert h.jobs.len() == 1
+    let asked = false
+    if h.jobs.try_recv() is .Ok(.OpenChannel { id }) { asked = id == "C7" }
+    assert asked
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move pictures)
+    std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move updates)
+    let _ = std.sync.Mutex.into_inner(move dir)
+}

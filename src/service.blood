@@ -107,6 +107,15 @@ shareable extern service Bell {
     fn wake(ms: u32) = "bs_mac_wake";
 }
 
+/// The Mac's network, for retries that should not wait once it is back. Any thread.
+shareable extern service NetWatch {
+    /// Starts watching; `fake` (the fake server) also listens for the test notification. Only the
+    /// first call counts.
+    fn start(fake: i32) = "bs_mac_network_watch";
+    /// Times the Mac joined or switched networks since `start`.
+    fn changes() -> u64 = "bs_mac_network_changes";
+}
+
 /// `native/mac.m`: what the window toolkit does not offer. Main thread only.
 extern service Mac {
     fn attach() -> i32 = "bs_mac_attach";

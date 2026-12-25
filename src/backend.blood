@@ -11,9 +11,47 @@ const BACKFILL_GROUP: u64 = 4
 const SOCKET_IDLE_MS: u64 = 20_000
 
 /// Everything the network threads use.
-pub bundle Net = { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Bell }
+pub bundle Net = { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, Bell, NetWatch }
 
 fn sleep_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// How often a waiting retry looks at the network.
+const NAP_STEP_MS: u64 = 200
+/// A network that keeps coming and going only cuts waits short this often; otherwise it backs off.
+const WAKE_GAP_NS: u64 = 30_000_000_000
+
+/// Network changes that may cut a retry wait short.
+struct Wake { seen: u64, at: u64 = 0 }
+
+/// True once for a network change after the last one seen, unless one did less than
+/// `WAKE_GAP_NS` ago.
+fn Wake.due(mut w: Wake, changes: u64, now: u64) -> bool {
+    if changes == w.seen { return false }
+    w.seen = changes
+    if w.at != 0 && now - w.at < WAKE_GAP_NS { return false }
+    w.at = now
+    true
+}
+
+/// Waits `ms` between tries, or less: true when the Mac got onto a network meanwhile, so the next
+/// try should go now.
+fn nap(ms: i64, mut w: Wake) -> bool needs { std.sys.Clock, NetWatch } { nap_with(ms, mut w, { => NetWatch.changes() }) }
+
+fn nap_with(ms: i64, mut w: Wake, changes: () -> u64) -> bool needs { std.sys.Clock } {
+    let end = after_ms(ms.to_u64())
+    loop {
+        let now = std.sys.Clock.now()
+        if w.due(changes(), now) { return true }
+        if now >= end { return false }
+        std.sys.Clock.sleep(std.time.millis(std.num.min((end - now) / 1_000_000 + 1, NAP_STEP_MS).to_i64()))
+    }
+}
+
+/// Seconds before the next try to sync: doubling to a minute, from the start after a network change.
+fn sync_wait(wait: i64, woken: bool) -> i64 { if woken { 2 } else { std.num.min(wait * 2, 60) } }
+
+/// Live connection failures in a row; a network change starts the count over.
+fn live_failures(failures: u64, woken: bool) -> u64 { if woken { 0 } else { failures } }
 
 /// A deadline on the monotonic clock.
 fn after_ms(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1_000_000 }
@@ -58,6 +96,7 @@ pub fn connect(h: Hub) needs { Net, std.tasks.Tasks } {
 /// False when Slack refused, which trying again would not change.
 fn Hub.catch_up(h: Hub, mut lane: Lane) -> bool needs { Net, std.tasks.Tasks } {
     let wait: i64 = 2
+    let wake = Wake { seen: NetWatch.changes() }
     let order: Vec<str> = []
     loop {
         try {
@@ -69,9 +108,9 @@ fn Hub.catch_up(h: Hub, mut lane: Lane) -> bool needs { Net, std.tasks.Tasks } {
                 if e is .Slack { .. } { return false }
             }
         }
-        sleep_ms(wait * 1000)
-        wait = std.num.min(wait * 2, 60)
+        wait = sync_wait(wait, nap(wait * 1000, mut wake))
     }
+    h.open_missed()
     let burst = std.num.min(order.len(), BACKFILL_BURST)
     h.backfill(mut lane, order[0..burst].to_vec(), false)
     let at = burst
@@ -276,10 +315,24 @@ fn Hub.learn_in(h: Hub, v: std.json.Value, key: str) needs { Net } { if v.get_vi
 
 /// Opens a conversation: its newest messages, without unread counts.
 fn Hub.load_channel(h: Hub, id: str) needs { Net } fails { ApiError } {
-    let history = h.get("conversations.history", [("channel", id.clone()), ("limit", HISTORY_LIMIT)])?
+    let history = try { h.get("conversations.history", [("channel", id.clone()), ("limit", HISTORY_LIMIT)])? } catch {
+        e => {
+            // Offline: asked again once Slack can be reached.
+            if e is .Net { .. } { h.dir.with { mut d => d.missed_open = id.clone() } }
+            fail e
+        }
+    }
+    // Loaded now, or no longer on screen.
+    h.dir.with { mut d => d.missed_open = "" }
     h.learn_in(history, "messages")
     let messages = h.parse_messages(history, "messages", id)
     h.emit(.ChannelLoaded { id: id.clone(), messages, counted: false, unread: 0, mentions: 0, last_read: "", has_older: jbool(history, "has_more") })
+}
+
+/// Asks again for the conversation that could not be opened offline, if any.
+fn Hub.open_missed(h: Hub) {
+    let id = h.dir.with { mut d => std.mem.take(mut d.missed_open) }
+    if id != "" { h.send(.OpenChannel { id }) }
 }
 
 /// Recent messages and unread counts for conversations that are not on screen, fetched together and
@@ -743,6 +796,7 @@ pub fn live(h: Hub) needs { Net } {
     // Wall clock, because monotonic timers stop while the Mac sleeps.
     let last_seen = now_secs()
     let recent: Vec<str> = []
+    let wake = Wake { seen: NetWatch.changes() }
     loop {
         let started = now_secs()
         let clean = false
@@ -760,7 +814,7 @@ pub fn live(h: Hub) needs { Net } {
         }
         failures = if now_secs() - started > 60 { 0 } else { failures + 1 }
         // Slack asks us to reconnect every few hours; only back off when it keeps failing.
-        if !clean || failures > 3 { sleep_ms(1000 * (1 << std.num.min(failures, 5)).to_i64()) }
+        if !clean || failures > 3 { failures = live_failures(failures, nap(1000 * (1 << std.num.min(failures, 5)).to_i64(), mut wake)) }
     }
 }
 
@@ -806,6 +860,7 @@ fn Hub.socket_session(h: Hub, mut last_seen: i64, mut recent: Vec<str>) needs { 
             let kind = jstr(v, "type")
             if kind == "hello" {
                 h.emit(.Online)
+                h.open_missed()
                 // Events sent while we were away are gone, so read them back.
                 if now_secs() - last_seen > 5 { h.emit(.CaughtUp) }
             } else if kind == "disconnect" {
