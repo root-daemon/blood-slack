@@ -1,0 +1,116 @@
+namespace slack
+
+// Per-frame cost as loaded history grows: run with
+// `BLOOD_SLACK_PERF=1 blood test -k frames --release --show-output`. Skipped otherwise.
+
+fn frames_on() -> bool needs { std.sys.Env } { (std.sys.Env.var("BLOOD_SLACK_PERF") ?? "") == "1" }
+
+fn fmsg(i: u64, chan: str) -> Message {
+    let text = match i % 5 {
+        0 => "short one $i"
+        1 => "message number $i with some text :thumbsup: in it and a link https://example.com/a/$i"
+        2 => "a *longer* message $i that goes on for a while so that it wraps onto a second line in the feed, with `code` and _italics_ mixed in for good measure"
+        3 => "```\nlet x = $i\nprint(x)\n```"
+        _ => "ok"
+    }
+    let m = Message { id: "${100000 + i * 30}.000100", ts: (100000 + i * 30).to_f64(), channel_id: chan.clone(), user_id: "U${2 + (i / 3) % 40}", author: "Person ${2 + (i / 3) % 40}", text, date: "Day ${i / 300}", time: "9:00 AM" }
+    if i % 7 == 0 { m.reactions = [Reaction { kind: "eyes", count: 2, mine: false, users: ["U2", "U3"] }] }
+    if i % 11 == 0 { m.reply_count = 3; m.latest_reply = "1.0"; m.reply_users = ["U2"] }
+    m
+}
+
+fn history(n: u64, replies: u64) -> App {
+    let a = App { me: "U1", now: 1_800_000_000, focused: true, active: "C1", online: true }
+    a.space = Workspace { id: "T1", name: "Team", short_name: "T", domain: "team.slack.com" }
+    a.users.insert("U1", User { id: "U1", name: "Me", handle: "me", real_name: "Me" })
+    for u in 2..2000u64 { a.users.insert("U$u", User { id: "U$u", name: "Person $u", handle: "person$u", real_name: "Person Number $u" }) }
+    let chans: Vec<Conversation> = []
+    for k in 0..500u64 { chans.push(Conversation { id: "R$k", name: "room-$k", kind: .Public, loaded: true, messages: [fmsg(1, "R$k")], last_read: "1.0" }) }
+    chans.push(Conversation { id: "C1", name: "general", kind: .Public, loaded: true, messages: [fmsg(i, "C1") for i in 0..n], last_read: "99999999999.0" })
+    a.chans = chans
+    a.sort_chans()
+    for _ in 0..SLOTS * 128 { a.fonts.ascii.push(8.0) }
+    if replies > 0 {
+        let parent = fmsg(n - 1, "C1")
+        a.right = .Thread(parent.id.clone())
+        a.replies = [parent]
+        for r in 0..replies { let m = fmsg(n + r, "C1"); m.parent_id = a.replies[0].id.clone(); m.reply_count = 0; a.replies.push(m) }
+        a.thread.stick = true
+    }
+    a.sync()
+    a
+}
+
+fn fon(mut a: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    a.update(m)
+    if a.refocus { a.refocus = false; c.focus(box_id(a.focus)) }
+    a.sync()
+    move c
+}
+
+fn us(t0: u64, t1: u64, n: u64) -> u64 { (t1 - t0) / n / 1000 }
+
+fn frames_case(label: str, n: u64, replies: u64) needs { std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let a = history(n, replies)
+    let t1 = std.perf.now_ns()
+    let w = ui.Scene.open<Msg>(8192, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let k: u64 = 40
+    let fx: f32 = 500.0
+    let fy: f32 = 300.0
+
+    // Idle / cursor-blink frame: nothing changed, the window is drawn again.
+    let i0 = std.perf.now_ns()
+    for _ in 0..k { a.frame += 1; w.invalidate(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    let i1 = std.perf.now_ns()
+
+    // Keystroke in the composer.
+    w.input_with(mut a, .Focus { id: box_id(.Main) }, draw, fon)
+    let k0 = std.perf.now_ns()
+    for _ in 0..k { w.input_with(mut a, .Commit { text: "a" }, draw, fon); a.sync(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    let k1 = std.perf.now_ns()
+    let typed = a.main.box.text.len()
+
+    // Hover moving between messages.
+    let h0 = std.perf.now_ns()
+    for j in 0..k { w.input_with(mut a, .Move { x: fx, y: fy + (j % 8).to_f32() * 30.0 }, draw, fon); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    let h1 = std.perf.now_ns()
+
+    // One-line scroll up and down.
+    let s0 = std.perf.now_ns()
+    for j in 0..k { w.input_with(mut a, .Wheel { x: fx, y: fy, dy: if j % 2 == 0 { -22.0 } else { 22.0 } }, draw, fon); a.sync(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    let s1 = std.perf.now_ns()
+
+    // Popup open, then closed.
+    let p0 = std.perf.now_ns()
+    for _ in 0..k {
+        a.update(.Pop(.ChannelMenu { id: "C1" })); a.sync(); w.invalidate(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        a.update(.ClosePopup); a.sync(); w.invalidate(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    }
+    let p1 = std.perf.now_ns()
+
+    // The draft grows or shrinks by a line, so the feed gets shorter or taller.
+    let g0 = std.perf.now_ns()
+    let kg: u64 = 10
+    for j in 0..kg { a.main.box.set(if j % 2 == 0 { "one\ntwo" } else { "one" }); a.sync(); w.invalidate(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    let g1 = std.perf.now_ns()
+
+    // A new message arrives in the open channel.
+    let m0 = std.perf.now_ns()
+    let km: u64 = 10
+    for j in 0..km { a.apply(.Received { id: "C1", message: fmsg(n + replies + 10 + j, "C1") }); a.sync(); w.invalidate(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    let m1 = std.perf.now_ns()
+
+    std.sys.Stdio.eprintln("FRAMES [$label] build ${(t1 - t0) / 1_000_000} ms | idle ${us(i0, i1, k)} us | key ${us(k0, k1, k)} us (typed $typed) | hover ${us(h0, h1, k)} us | scroll ${us(s0, s1, k)} us | popup open+close ${us(p0, p1, k)} us | new msg ${us(m0, m1, km)} us | draft +-1 line ${us(g0, g1, kg)} us")
+}
+
+test "frames by history" { provide { std.sys.Host } { if frames_on() { frames_all() } } }
+fn frames_all() needs { std.sys.Stdio } {
+    frames_case("200", 200, 0)
+    frames_case("10k", 10000, 0)
+    frames_case("50k", 50000, 0)
+    frames_case("200 + 5k thread", 200, 5000)
+    frames_case("10k + 5k thread", 10000, 5000)
+}
