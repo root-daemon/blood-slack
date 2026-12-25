@@ -725,6 +725,8 @@ fn App.receive(mut a: App, id: str, move m: Message) {
         if m.ts > a.chans[i].last_activity { a.chans[i].last_activity = m.ts }
         // While looking at old messages, new ones wait below "Jump to latest".
         if !a.chans[i].has_newer { let _ = upsert(mut a.chans[i].messages, m.clone()) }
+        // Live traffic in closed conversations would otherwise pile up for as long as the app runs.
+        if id != a.active { trim_closed(mut a.chans[i]) }
         if is_new && is_unread(m, ts_num(a.chans[i].last_read), a.me) {
             a.chans[i].unread += 1
             if m.mentions_me || a.chans[i].kind.is_dm() { a.chans[i].mentions += 1 }
@@ -955,10 +957,17 @@ fn App.leave(mut a: App) {
             a.chans[i].messages.clear()
             a.chans[i].has_newer = false
             a.chans[i].loaded = false
-        } else if a.chans[i].messages.len() > 60 {
-            a.chans[i].messages.drop_front(a.chans[i].messages.len() - 60)
-            a.chans[i].has_older = true
-        }
+        } else { trim_closed(mut a.chans[i]) }
+    }
+}
+
+/// Messages kept for a conversation that is not open. Opening it loads the latest page again.
+const KEEP_CLOSED: u64 = 60
+
+fn trim_closed(mut c: Conversation) {
+    if c.messages.len() > KEEP_CLOSED {
+        c.messages.drop_front(c.messages.len() - KEEP_CLOSED)
+        c.has_older = true
     }
 }
 
