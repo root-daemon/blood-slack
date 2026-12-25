@@ -222,6 +222,9 @@ pub struct App {
     healed: u64 = 0
     /// Where the next check of rows off screen starts.
     audit_at: u64 = 0
+    /// The same for the open thread.
+    touched_replies: Vec<str> = []
+    thread_audit_at: u64 = 0
     /// Row heights depend on the width they were made for.
     laid_w: f32 = 0.0
     /// Lay every row out again; the old ones only say what was on screen.
@@ -529,11 +532,15 @@ pub fn App.apply(mut a: App, move u: Update) {
                 for m in mut a.chans[i].messages { if m.id == parent_id && m.reply_count < count { m.reply_count = count } }
             }
             a.touch(parent_id)
+            // Replies loaded again: every thread row is made again.
+            a.thread.of = ""
+            a.touch_reply(parent_id)
         }
         .Received { id, message } => a.receive(id, message)
         .Changed { id, message } => {
             if a.find(id) is .Some(i) { replace_in(mut a.chans[i].messages, message) }
             replace_in(mut a.replies, message)
+            if id == a.active && (message.parent_id != "" || a.right == .Thread(message.id.clone())) { a.touch_reply(message.id) }
             if id == a.active { a.touch(message.id) }
         }
         .Deleted { id, ts } => {
@@ -547,17 +554,22 @@ pub fn App.apply(mut a: App, move u: Update) {
                 }
                 if id == a.active { a.touch(parent) }
             }
+            if id == a.active && a.replies.len() < before { a.touch_reply(ts) }
             if id == a.active { a.touch(ts) }
         }
         .Sent { id, temp_id, message } => {
             if a.find(id) is .Some(i) { drop_message(mut a.chans[i].messages, temp_id) }
+            let before = a.replies.len()
             a.replies.retain { m => m.id != temp_id }
+            if id == a.active && a.replies.len() < before { a.touch_reply(temp_id) }
             if id == a.active { a.touch(temp_id) }
             a.receive(id, message)
         }
         .SendFailed { id, temp_id, error } => {
             if a.find(id) is .Some(i) { for m in mut a.chans[i].messages { if m.id == temp_id { m.state = .Failed } } }
-            for m in mut a.replies { if m.id == temp_id { m.state = .Failed } }
+            let failed = false
+            for m in mut a.replies { if m.id == temp_id { m.state = .Failed; failed = true } }
+            if id == a.active && failed { a.touch_reply(temp_id) }
             if id == a.active { a.touch(temp_id) }
             a.say("Message not sent: $error", true)
         }
@@ -728,8 +740,12 @@ fn App.receive(mut a: App, id: str, move m: Message) {
         let open = id == a.active && a.right == .Thread(m.parent_id.clone())
         visible = in_view && open
         if open {
-            if mine { let _ = drop_first_pending(mut a.replies) }
+            if mine {
+                let dropped = drop_first_pending(mut a.replies)
+                if dropped != "" { a.touch_reply(dropped) }
+            }
             is_new = upsert(mut a.replies, m.clone())
+            a.touch_reply(m.id)
         }
         if id == a.active { a.touch(m.parent_id) }
         for p in mut a.chans[i].messages {
@@ -798,7 +814,9 @@ pub fn summary(m: Message, limit: u64) -> str {
 fn App.set_reaction(mut a: App, id: str, ts: str, kind: str, user: str, added: bool) {
     let mine = user == a.me
     if a.find(id) is .Some(i) { for m in mut a.chans[i].messages { if m.id == ts { react_to(mut m.reactions, kind, user, mine, added) } } }
-    for m in mut a.replies { if m.id == ts { react_to(mut m.reactions, kind, user, mine, added) } }
+    let in_thread = false
+    for m in mut a.replies { if m.id == ts { react_to(mut m.reactions, kind, user, mine, added); in_thread = true } }
+    if id == a.active && in_thread { a.touch_reply(ts) }
     if id == a.active { a.touch(ts) }
 }
 
@@ -1381,20 +1399,124 @@ fn App.patch_rows(mut a: App, width: f32) -> bool {
     // Rows taken for reuse left blanks; `splice` needs their keys to keep what is on screen.
     for r in at..stop { a.feed.rows[r].key = span_keys[r - at] }
     a.feed.new_at = new_at
-    // Keep the ids and times in step with the rows.
-    if end == end_old {
-        for k in from..end { a.feed.ids[k] = a.chans[i].messages[k].id.clone(); a.feed.tss[k] = if a.chans[i].messages[k].is_sent() { a.chans[i].messages[k].ts } else { 1e300 } }
-    } else {
-        let ids_tail: Vec<str> = []
-        let tss_tail: Vec<f64> = []
-        while a.feed.ids.len() > end_old { ids_tail.push(a.feed.ids.pop() ?? ""); tss_tail.push(a.feed.tss.pop() ?? 0.0) }
-        a.feed.ids.truncate(from)
-        a.feed.tss.truncate(from)
-        for k in from..end { a.feed.ids.push(a.chans[i].messages[k].id.clone()); a.feed.tss.push(if a.chans[i].messages[k].is_sent() { a.chans[i].messages[k].ts } else { 1e300 }) }
-        while ids_tail.len() > 0 { a.feed.ids.push(ids_tail.pop() ?? ""); a.feed.tss.push(tss_tail.pop() ?? 0.0) }
-    }
+    a.feed.note_span(a.chans[i].messages, from, end, end_old)
     a.feed.splice(at, stop - at, made, end_old, end)
     true
+}
+
+/// Keeps the ids and times in step with the rows: messages `from..end_old` became `from..end`.
+fn Feed.note_span(mut f: Feed, ms: Vec<Message>, from: u64, end: u64, end_old: u64) {
+    if end == end_old {
+        for k in from..end { f.ids[k] = ms[k].id.clone(); f.tss[k] = if ms[k].is_sent() { ms[k].ts } else { 1e300 } }
+        return
+    }
+    let ids_tail: Vec<str> = []
+    let tss_tail: Vec<f64> = []
+    while f.ids.len() > end_old { ids_tail.push(f.ids.pop() ?? ""); tss_tail.push(f.tss.pop() ?? 0.0) }
+    f.ids.truncate(from)
+    f.tss.truncate(from)
+    for k in from..end { f.ids.push(ms[k].id.clone()); f.tss.push(if ms[k].is_sent() { ms[k].ts } else { 1e300 }) }
+    while ids_tail.len() > 0 { f.ids.push(ids_tail.pop() ?? ""); f.tss.push(tss_tail.pop() ?? 0.0) }
+}
+
+/// Which thread is open, for telling its rows from another thread's.
+fn App.thread_key(a: App) -> str { if a.right is .Thread(t) { "${a.active}/$t" } else { "" } }
+
+/// Notes that a message of the open thread was added, changed or removed, as `App.touch` does
+/// for the conversation.
+fn App.touch_reply(mut a: App, id: str) {
+    if !(a.right is .Thread(_)) { return }
+    if a.touched_replies.len() >= 256 { a.dirty = true; return }
+    if !a.touched_replies.contains(id) { a.touched_replies.push(id.clone()) }
+}
+
+/// `App.patch_rows` for the open thread. Its rows are the first message, the reply count, then
+/// one row per reply; a change to the first message makes every row again.
+fn App.patch_thread_rows(mut a: App) -> bool {
+    let i = a.find(a.active) ?? return false
+    let total = a.thread.rows.len()
+    let n_old = a.thread.ids.len()
+    let n = a.replies.len()
+    if a.relay || a.thread.of != a.thread_key() || n_old == 0 || n == 0 || total != n_old + 1 || a.thread.list.len() != total { return false }
+    if a.replies[0].id != a.thread.ids[0] { return false }
+    let from = std.num.min(n_old, n)
+    let end_old: u64 = 0
+    let end: u64 = 0
+    for t in a.touched_replies {
+        if index_by_ts_in(a.thread.ids, a.thread.tss, t) is .Some(k) { from = std.num.min(from, k); end_old = std.num.max(end_old, k + 1) }
+        if index_by_ts(a.replies, t) is .Some(k) { from = std.num.min(from, k); end = std.num.max(end, k + 1) }
+    }
+    if from == 0 { return false }
+    let after = std.num.min(n_old - std.num.max(end_old, from), n - std.num.max(end, from))
+    if after > 0 { after -= 1 }
+    let end_old = n_old - after
+    let end = n - after
+    let ms = a.replies
+    if ms[from - 1].id != a.thread.ids[from - 1] { return false }
+    if after > 0 && (ms[end].id != a.thread.ids[end_old] || ms[n - 1].id != a.thread.ids[n_old - 1]) { return false }
+    let at = from + 1
+    let stop = end_old + 1
+    let known: Map<u64, u64> = Map.new()
+    for r in at..stop { known.insert(a.thread.rows[r].key, r) }
+    let span_keys: Vec<u64> = [a.thread.rows[r].key for r in at..stop]
+    let old = std.mem.take(mut a.thread.rows)
+    let made: Vec<Row> = []
+    let prev: Option<u64> = .Some(from - 1)
+    for k in from..end {
+        let (p, _) = a.add_rows(true, i, k, prev, true, RIGHT_W, known, mut old, mut made)
+        prev = p
+    }
+    a.thread.rows = old
+    for r in at..stop { a.thread.rows[r].key = span_keys[r - at] }
+    a.thread.note_span(a.replies, from, end, end_old)
+    a.thread.splice(at, stop - at, made, end_old, end)
+    // The reply count under the first message; same height, so the list stays.
+    let count = std.num.max(a.replies[0].reply_count, (n - 1).to_u32())
+    let key = 9 + count.to_u64() * 16
+    if a.thread.rows[1].key != key { let _ = std.Vec.replace(mut a.thread.rows, 1, Row { key, kind: .ThreadCount(count), h: 32.0 }) ?? Row { key: 0, kind: .New } }
+    true
+}
+
+/// `App.rows_hold` for the open thread.
+fn App.thread_rows_hold(mut a: App) -> bool {
+    if a.relay || !(a.right is .Thread(_)) || a.thread.of != a.thread_key() || a.thread.rows.len() == 0 { return true }
+    let n = a.replies.len()
+    if n == 0 || a.thread.ids.len() != n || a.thread.rows.len() != n + 1 { return false }
+    let count = std.num.max(a.replies[0].reply_count, (n - 1).to_u32())
+    if a.thread.rows[1].key != 9 + count.to_u64() * 16 { return false }
+    let at = a.thread.list.shown()
+    if !a.thread_rows_hold_in(at.first, at.end) { return false }
+    let total = a.thread.rows.len()
+    let from = if a.thread_audit_at >= total { 0 } else { a.thread_audit_at }
+    a.thread_audit_at = from + 32
+    a.thread_rows_hold_in(from, from + 32)
+}
+
+fn App.thread_rows_hold_in(a: App, lo: u64, hi: u64) -> bool {
+    let rows = a.thread.rows
+    let ms = a.replies
+    for r in lo..std.num.min(hi, rows.len()) {
+        if !(rows[r].kind is .Message) { continue }
+        let k = rows[r].ix
+        if k >= ms.len() || ms[k].id != a.thread.ids[k] || ms[k].revision(rows[r].compact) != rows[r].key { return false }
+        let ok = if r == 0 { k == 0 && !rows[r].compact } else {
+            match rows[r - 1].kind {
+                .Message => k > 1 && rows[r - 1].ix == k - 1 && rows[r].compact == same_day_close(ms[k - 1], ms[k])
+                .ThreadCount(_) => k == 1 && !rows[r].compact
+                _ => false
+            }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Notes what the thread rows were made from, for `App.patch_thread_rows`.
+fn App.note_thread_rows(mut a: App) {
+    a.thread.of = a.thread_key()
+    a.thread.ids.clear()
+    a.thread.tss.clear()
+    for m in a.replies { a.thread.ids.push(m.id.clone()); a.thread.tss.push(if m.is_sent() { m.ts } else { 1e300 }) }
 }
 
 fn list_of(rows: Vec<Row>, view: f32) -> ui.VList {
@@ -1541,21 +1663,31 @@ pub fn App.sync(mut a: App) {
     if tv != a.thread.view { a.thread.view = tv; a.dirty = true }
     // Rows on screen are checked against their messages every time, so a change no one noted
     // is put right at once.
-    if !a.dirty && a.touched.len() == 0 && a.fonts.ready() && !a.rows_hold() { a.dirty = true; a.healed += 1 }
-    if (!a.dirty && a.touched.len() == 0) || !a.fonts.ready() { return }
-    let full = a.dirty || !a.patch_rows(w)
-    if !full && !a.rows_hold() { full = true; a.healed += 1 }
-    if full {
-        let rows = a.make_rows(false, w, a.feed.rows.clone())
-        a.feed.put(rows)
-        a.note_rows()
+    let quiet = !a.dirty && a.touched.len() == 0 && a.touched_replies.len() == 0
+    if quiet && a.fonts.ready() && (!a.rows_hold() || !a.thread_rows_hold()) { a.dirty = true; a.healed += 1 }
+    if (!a.dirty && a.touched.len() == 0 && a.touched_replies.len() == 0) || !a.fonts.ready() { return }
+    let all = a.dirty
+    if all || a.touched.len() > 0 {
+        let full = all || !a.patch_rows(w)
+        if !full && !a.rows_hold() { full = true; a.healed += 1 }
+        if full {
+            let rows = a.make_rows(false, w, a.feed.rows.clone())
+            a.feed.put(rows)
+            a.note_rows()
+        }
     }
     a.dirty = false
     a.touched.clear()
     if a.right is .Thread(_) {
-        let more = a.make_rows(true, RIGHT_W, a.thread.rows.clone())
-        a.thread.put(more)
+        let full = all || (a.touched_replies.len() > 0 && !a.patch_thread_rows())
+        if !full && !a.thread_rows_hold() { full = true; a.healed += 1 }
+        if full {
+            let more = a.make_rows(true, RIGHT_W, a.thread.rows.clone())
+            a.thread.put(more)
+            a.note_thread_rows()
+        }
     }
+    a.touched_replies.clear()
     a.relay = false
     if a.jump_to != "" {
         let want = a.jump_to.clone()

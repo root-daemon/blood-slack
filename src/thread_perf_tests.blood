@@ -1,0 +1,54 @@
+namespace slack
+
+// Cost of one live change in an open thread, end to end (the change, then sync).
+// Run with `BLOOD_SLACK_PERF=1 blood test -k "thread perf" --release --show-output`.
+
+/// The channel of `big`, with the thread under its last message open and `n` replies loaded.
+fn big_thread(n: u64) -> App {
+    let a = big(1000, 60, 200, 50)
+    let i = a.find("C1") ?? 0
+    let parent = a.chans[i].messages[a.chans[i].messages.len() - 1].clone()
+    a.open_thread(parent.id)
+    let replies: Vec<Message> = []
+    for k in 0..n { replies.push(Message { parent_id: parent.id.clone(), ..pmsg(2000 + k, if k % 3 == 0 { "U2" } else { "U3" }) }) }
+    a.apply(.ThreadLoaded { id: "C1", parent: .Some(Message { reply_count: n.to_u32(), ..parent.clone() }), parent_id: parent.id.clone(), replies })
+    a.sync()
+    a
+}
+
+fn last_reply(a: App) -> Message { a.replies[a.replies.len() - 1].clone() }
+
+fn one_thread_change(mut a: App, kind: str, k: u64) {
+    if kind == "reply" {
+        let parent = a.replies[0].id.clone()
+        a.receive("C1", Message { parent_id: parent, ..pmsg(900000 + k, if k % 3 == 0 { "U2" } else { "U3" }) })
+    } else if kind == "reaction" { let id = last_reply(a).id; a.set_reaction("C1", id, "fire", "U2", k % 2 == 0) }
+    else if kind == "edit" {
+        let m = last_reply(a)
+        a.apply(.Changed { id: "C1", message: Message { text: "edited $k ${m.text}", edited: true, ..m } })
+    }
+    else if kind == "delete" { let id = last_reply(a).id; a.apply(.Deleted { id: "C1", ts: id }) }
+}
+
+fn thread_change_cost(mut a: App, n: u64, kind: str, samples: u64) needs { std.sys.Stdio } {
+    let all: Vec<u64> = []
+    for k in 0..samples {
+        let t0 = std.perf.now_ns()
+        one_thread_change(mut a, kind, k)
+        a.sync()
+        all.push(std.perf.now_ns() - t0)
+    }
+    std.sys.Stdio.eprintln("THREAD n=$n $kind: ${median_us(mut all)} us")
+}
+
+fn thread_perf_at(n: u64) needs { std.sys.Stdio } {
+    for kind in ["reply", "reaction", "edit", "delete"] {
+        let a = big_thread(n)
+        thread_change_cost(mut a, n, kind, 21)
+    }
+}
+
+test "thread perf 20" { provide { std.sys.Host } { if perf_on() { thread_perf_at(20) } } }
+test "thread perf 1k" { provide { std.sys.Host } { if perf_on() { thread_perf_at(1000) } } }
+test "thread perf 5k" { provide { std.sys.Host } { if perf_on() { thread_perf_at(5000) } } }
+test "thread perf 20k" { provide { std.sys.Host } { if perf_on() { thread_perf_at(20000) } } }
