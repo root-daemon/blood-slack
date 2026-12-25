@@ -123,6 +123,70 @@ test "conversations" {
     assert p.kind == .Private && p.topic == "see board"
 }
 
+/// The scan group DMs used before `handle_index`: the first person in the directory with each handle.
+fn scan_mpim(d: Dir, raw: str) -> (str, Vec<str>) {
+    let members: Vec<str> = []
+    let names: Vec<str> = []
+    for handle in raw.split("--") {
+        let found = false
+        for u in d.users.values_view() {
+            if u.handle == handle {
+                found = true
+                members.push(u.id.clone())
+                if u.id != d.me { names.push(u.name.clone()) }
+                break
+            }
+        }
+        if !found { names.push(handle.clone()) }
+    }
+    (std.text.join(names, ", "), members)
+}
+
+test "group DM names match a scan of every person" {
+    let rng = std.rand.seeded(42)
+    // Few distinct handles and names, so duplicates, renames and the user themself come up often.
+    let handles = ["ann", "bob", "cy", "dee", "ed", "fay", "", "x.y"]
+    for round in 0..200u64 {
+        let d = Dir { me: "U${rng.below(12)}" }
+        for _ in 0..rng.below(20) {
+            let id = "U${rng.below(12)}"
+            let h = handles[rng.below(handles.len())]
+            let shown = if rng.below(3) == 0 { "" } else { "Name ${rng.below(4)}" }
+            if rng.below(8) == 0 {
+                // Someone users.info could not find: no handle at all.
+                d.users.insert(id.clone(), User { id: id.clone(), name: "Unknown", initials: "?" })
+            } else {
+                let deleted = rng.below(4) == 0
+                let _ = d.add_user(js("{\"id\":\"$id\",\"name\":\"$h\",\"deleted\":$deleted,\"profile\":{\"display_name\":\"$shown\",\"real_name\":\"Real $id\"}}"))
+            }
+        }
+        for k in 0..10u64 {
+            let parts: Vec<str> = []
+            for _ in 0..1 + rng.below(4) {
+                parts.push(if rng.below(5) == 0 { "gone${rng.below(3)}" } else if rng.below(6) == 0 { "U${rng.below(12)}" } else { handles[rng.below(handles.len())].clone() })
+            }
+            let raw = std.text.join(parts, "--")
+            let full = if rng.below(4) == 0 { raw.clone() } else { "mpdm-$raw-${1 + rng.below(3)}" }
+            let id = "G$round-$k"
+            let .Some(g) = d.conversation(js("{\"id\":\"$id\",\"is_mpim\":true,\"name\":\"$full\"}")) else { assert false
+ return }
+            // The same trimming `conversation` does, then the old scan.
+            let want_raw = if full == "" { id.clone() } else { full.clone() }
+            if want_raw.starts_with("mpdm-") { want_raw = want_raw[5..want_raw.len()].clone() }
+            let b: [u8] = want_raw
+            let end = b.len()
+            while end > 0 && b[end - 1] >= '0' && b[end - 1] <= '9' { end -= 1 }
+            if end > 0 && b[end - 1] == '-' { want_raw = want_raw[0..end - 1].clone() }
+            let (name, members) = scan_mpim(d, want_raw)
+            assert g.name == name && g.members == members
+            // A sync shares one index across every group DM.
+            let .Some(s) = d.conversation_in(js("{\"id\":\"$id\",\"is_mpim\":true,\"name\":\"$full\"}"), d.handle_index()) else { assert false
+ return }
+            assert s.name == name && s.members == members
+        }
+    }
+}
+
 test "messages" { provide { std.sys.Clock.Live } { check_messages() } }
 
 fn check_messages() needs { std.sys.Clock } {

@@ -166,11 +166,12 @@ fn Hub.initial_sync(h: Hub, mut lane: Lane) -> Vec<str> needs { Net, std.tasks.T
         recent.sort_by { a, b => b.0.cmp(a.0) }
         let channels: Vec<Conversation> = []
         let shown: Set<str> = Set.new()
+        let handles = d.handle_index()
         for page in convs {
             let .Some(list) = page.get_view("channels") else { continue }
             for i in 0..list.len() {
                 let .Some(c) = list.at_view(i) else { break }
-                if d.conversation(c) is .Some(x) {
+                if d.conversation_in(c, handles) is .Some(x) {
                     let _ = shown.insert(x.id.clone())
                     channels.push(x.clone())
                 }
