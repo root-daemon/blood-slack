@@ -131,6 +131,8 @@ pub struct Hub {
     pictures: view std.sync.Channel<Cmd>
     /// Jobs that mostly sleep to stay within Slack's limits.
     slow: view std.sync.Channel<Cmd>
+    /// Uploads and downloads, which can take minutes on a slow link, so they never hold up a click.
+    files: view std.sync.Channel<Cmd>
     updates: view std.sync.Channel<Update>
     base: str
     user_token: str
@@ -162,5 +164,6 @@ pub fn Hub.emit_later(h: Hub, move u: Update) { let _ = h.updates.try_send(move 
 pub fn Hub.send(h: Hub, move c: Cmd) {
     if c is .FetchImage { .. } { let _ = h.pictures.try_send(move c) }
     else if c is .PollPresence { .. } { let _ = h.slow.try_send(move c) }
+    else if c is .UploadFiles { .. } || c is .Download { .. } { let _ = h.files.try_send(move c) }
     else { let _ = h.jobs.try_send(move c) }
 }
