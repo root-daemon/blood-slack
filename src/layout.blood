@@ -31,6 +31,8 @@ pub struct Fonts {
     ascii: Vec<f32> = []
     wide: Map<u32, f32> = Map.new()
     missing: Vec<u32> = []
+    /// Measured since rows were last laid out: only rows that use them are laid out again.
+    fresh: Set<u32> = Set.new()
 }
 
 pub fn Fonts.ascii_len() -> u64 { SLOTS * 128 }
@@ -59,10 +61,34 @@ pub fn Fonts.measure_missing(mut f: Fonts, sh: ui.Window) -> bool needs { ui.Win
     let changed = false
     for c in todo {
         if f.wide.contains(c) { continue }
-        f.wide.insert(c, sh.measure_text(std.text.from_scalar(c), 15.0, ui.FACE_REGULAR, ""))
+        f.add_wide(c, sh.measure_text(std.text.from_scalar(c), 15.0, ui.FACE_REGULAR, ""))
         changed = true
     }
     changed
+}
+
+pub fn Fonts.add_wide(mut f: Fonts, c: u32, w: f32) {
+    f.wide.insert(c, w)
+    let _ = f.fresh.insert(c)
+}
+
+fn Fonts.has_fresh(f: Fonts, s: view str) -> bool {
+    if f.fresh.len() == 0 || s.is_ascii() { return false }
+    for ch in s.chars() { if f.fresh.contains(ch) { return true } }
+    false
+}
+
+/// Whether laying the message out again could give a different result now that the characters
+/// in `fresh` are measured. Covers every string `message_parts` measures.
+pub fn Fonts.reshapes(f: Fonts, m: Message) -> bool {
+    if f.fresh.len() == 0 { return false }
+    // Text cut short ends in an ellipsis, measured like any other character.
+    if f.fresh.contains(0x2026) && (m.notice || m.attachments.len() > 0) { return true }
+    if f.has_fresh(m.text) || f.has_fresh(m.author) { return true }
+    for a in m.attachments {
+        if f.has_fresh(a.title) || f.has_fresh(a.text) || f.has_fresh(a.service) || f.has_fresh(a.author) { return true }
+    }
+    false
 }
 
 fn size_of(slot: u8) -> f32 { if slot == MONO || slot == SMALL { 13.0 } else if slot == TITLE { 22.0 } else { 15.0 } }
@@ -269,6 +295,8 @@ pub struct Row {
     compact: bool = false
     h: f32 = 0.0
     parts: Vec<Part> = []
+    /// The width `parts` and `h` were laid out for.
+    w: f32 = 0.0
 }
 
 /// Left edge of a message's content inside its row.

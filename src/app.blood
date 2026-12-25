@@ -211,6 +211,8 @@ pub struct App {
     laid_w: f32 = 0.0
     /// Lay every row out again; the old ones only say what was on screen.
     relay: bool = true
+    /// Some rows off screen are still laid out for an older width.
+    unsettled: bool = false
     loading_older: bool = false
     /// Messages after this Slack time are drawn under a "New" line; 0 for none.
     new_since: f64 = 0.0
@@ -281,6 +283,8 @@ pub const EMOJI_COLS: u64 = 9
 pub const SIDEBAR_W: f32 = 260.0
 pub const DM_W: f32 = 300.0
 pub const RIGHT_W: f32 = 400.0
+/// Rows laid out again per sync, beyond those near the screen, after the width changed.
+const SETTLE_ROWS: u64 = 1000
 
 pub const COMMANDS: [(str, str); 10] = [
     ("status", "Set your status, e.g. /status :palm_tree: Vacation")
@@ -1147,7 +1151,9 @@ fn same_day_close(p: Message, m: Message) -> bool {
     p.user_id == m.user_id && p.author == m.author && !p.notice && !m.notice && (!m.is_sent() || !p.is_sent() || m.ts - p.ts < 300.0)
 }
 
-fn App.make_rows(mut a: App, thread: bool, width: f32, move old: Vec<Row>) -> Vec<Row> {
+/// Rows laid out for another width are laid out again when they are in `near` (old row
+/// numbers) or while `spare` lasts; the others keep their old layout until a later sync.
+fn App.make_rows(mut a: App, thread: bool, width: f32, move old: Vec<Row>, near: (u64, u64), spare: u64) -> Vec<Row> {
     let known: Map<u64, u64> = Map.new()
     if !a.relay { for i in 0..old.len() { known.insert(old[i].key, i) } }
     let out: Vec<Row> = []
@@ -1160,6 +1166,7 @@ fn App.make_rows(mut a: App, thread: bool, width: f32, move old: Vec<Row>) -> Ve
             out.push(Row { key: hash_text(3, about), kind: .Intro, h: if a.chans[i].kind is .Dm { 150.0 } else { 92.0 } })
         }
     }
+    let spare_left = spare
     let new_shown = thread || a.new_since == 0.0
     let prev: Option<u64> = .None
     for k in 0..n {
@@ -1183,16 +1190,24 @@ fn App.make_rows(mut a: App, thread: bool, width: f32, move old: Vec<Row>) -> Ve
         a.fonts.learn(m.author)
         for x in m.attachments { a.fonts.learn(x.title); a.fonts.learn(x.text) }
         let key = m.revision(compact)
+        let reuse = false
         if known.get_cloned(key) is .Some(at) {
-            let row = std.Vec.replace(mut old, at, Row { key: 0, kind: .New }) ?? Row { key: 0, kind: .New }
-            row.ix = k
-            out.push(row)
-        } else {
+            let stale = old[at].w != width
+            let close = at >= near.0 && at < near.1
+            reuse = !a.fonts.reshapes(m) && (!stale || (!close && spare_left == 0))
+            if !reuse && stale && !close && spare_left > 0 { spare_left -= 1 }
+            if reuse {
+                let row = std.Vec.replace(mut old, at, Row { key: 0, kind: .New }) ?? Row { key: 0, kind: .New }
+                row.ix = k
+                out.push(row)
+            }
+        }
+        if !reuse {
             let parts = message_parts(a.fonts, m, compact, a.custom, width, !thread)
             let h: f32 = if compact { 6.0 } else { 12.0 }
             for x in 0..parts.len() { h += parts[x].h + if x > 0 { parts[x].gap } else { 0.0 } }
             if !compact && !m.notice && h < 48.0 { h = 48.0 }
-            out.push(Row { key, kind: .Message, ix: k, compact, h, parts })
+            out.push(Row { key, kind: .Message, ix: k, compact, h, parts, w: width })
         }
         prev = .Some(k)
         if thread && k == 0 {
@@ -1241,9 +1256,33 @@ fn Feed.put(mut f: Feed, move rows: Vec<Row>) {
     }
 }
 
+/// Rows within two screens of what is shown: these are laid out at a new width at once.
+fn Feed.near(f: Feed) -> (u64, u64) {
+    let n = f.rows.len()
+    if n == 0 || f.list.len() != n { return (0, n) }
+    let screen = ui.engine.units(f.view)
+    let at = f.list.offset()
+    let lo = f.list.rows.seek(at - 2 * screen).row
+    let hi = f.list.rows.seek(at + 3 * screen).row + 1
+    (lo, std.num.min(hi, n))
+}
+
+fn Feed.stale(f: Feed, width: f32, from: u64, to: u64) -> bool {
+    for i in from..to { if f.rows[i].kind is .Message && f.rows[i].w != width { return true } }
+    false
+}
+
 pub fn Feed.scroll(mut f: Feed, dy: f32) {
     let _ = f.list.scroll_by(dy)
     f.stick = f.list.offset() + ui.engine.units(f.view + 4.0) >= ui.engine.units(total_h(f.rows))
+}
+
+/// After new characters are measured: rows are laid out again only when a shown message uses one.
+pub fn App.measured(mut a: App) {
+    let used = a.replies.any({ m => a.fonts.reshapes(m) })
+    if !used { if a.find(a.active) is .Some(i) { used = a.chans[i].messages.any({ m => a.fonts.reshapes(m) }) } }
+    if used { a.dirty = true } else { a.fonts.fresh.clear() }
+    a.sync()
 }
 
 /// Rebuilds the rows of both lists when messages or the width changed.
@@ -1252,25 +1291,32 @@ pub fn App.sync(mut a: App) {
     a.fonts.learn(a.reply.box.text)
     a.fonts.learn(a.field.text)
     let w = a.stage_w()
-    if w != a.laid_w {
+    let resized = w != a.laid_w
+    if resized {
         a.laid_w = w
-        a.relay = true
         a.dirty = true
     }
     let v = a.feed_h()
     if v != a.feed.view { a.feed.view = v; a.dirty = true }
     let tv = a.thread_h()
     if tv != a.thread.view { a.thread.view = tv; a.dirty = true }
-    if !a.dirty || !a.fonts.ready() { return }
+    if (!a.dirty && !a.unsettled) || !a.fonts.ready() { return }
     a.dirty = false
-    let rows = a.make_rows(false, w, a.feed.rows.clone())
+    // While the width keeps changing, as in a live resize, a long channel lays out only the rows
+    // near the screen; the rest follow a chunk per sync once the width holds still.
+    let spare = if resized && a.feed.rows.len() > SETTLE_ROWS { 0 } else { SETTLE_ROWS }
+    let rows = a.make_rows(false, w, a.feed.rows.clone(), a.feed.near(), spare)
     a.feed.put(rows)
     if a.right is .Thread(_) {
-        let more = a.make_rows(true, RIGHT_W, a.thread.rows.clone())
+        // The thread pane's width never changes.
+        let more = a.make_rows(true, RIGHT_W, a.thread.rows.clone(), (0, a.thread.rows.len()), 0)
         a.thread.put(more)
     }
     a.relay = false
+    a.fonts.fresh.clear()
     if a.jump_to != "" {
+        a.unsettled = a.feed.stale(w, 0, a.feed.rows.len())
+        a.lay_all()
         let want = a.jump_to.clone()
         let i = a.find(a.active) ?? return
         let at = a.feed.rows.find_index { r => r.kind is .Message && a.chans[i].messages[r.ix].id == want }
@@ -1282,6 +1328,30 @@ pub fn App.sync(mut a: App) {
             a.jump_to = ""
         }
     }
+    a.unsettled = a.feed.stale(w, 0, a.feed.rows.len())
+    a.lay_near()
+}
+
+/// Lays out rows for an older width that are near the screen, wherever it has moved since the
+/// last sync, so none is drawn. Each turn lays out every such row, so this ends.
+fn App.lay_near(mut a: App) {
+    if !a.unsettled { return }
+    loop {
+        let (lo, hi) = a.feed.near()
+        if !a.feed.stale(a.laid_w, lo, hi) { break }
+        let rows = a.make_rows(false, a.laid_w, a.feed.rows.clone(), (lo, hi), 0)
+        a.feed.put(rows)
+    }
+    a.unsettled = a.feed.stale(a.laid_w, 0, a.feed.rows.len())
+}
+
+/// Lays out every row still made for an older width. Rare and bounded: before reading text out
+/// of rows that may be off screen, or jumping to one.
+fn App.lay_all(mut a: App) {
+    if !a.unsettled { return }
+    let rows = a.make_rows(false, a.laid_w, a.feed.rows.clone(), (0, a.feed.rows.len()), 0)
+    a.feed.put(rows)
+    a.unsettled = false
 }
 
 pub fn composer_h(f: Fonts, c: Composer, width: f32) -> f32 {
@@ -1909,6 +1979,16 @@ pub fn Msg.takes_focus(m: Msg) -> bool {
 // -- Messages from the window -----------------------------------------------------------------
 
 pub fn App.update(mut a: App, move msg: Msg) {
+    // Selections and copies read rows that may be off screen; jumps land anywhere.
+    let reads = msg is .SelectFrom { .. } | .SelectTo { .. } | .Jump { .. } | .Notified(_)
+    if msg is .Key { mods, .. } { if mods.cmd { reads = true } }
+    if reads { a.lay_all() }
+    a.on_msg(move msg)
+    // Whatever moved the view, rows on screen are for the current width before the next frame.
+    a.lay_near()
+}
+
+fn App.on_msg(mut a: App, move msg: Msg) {
     match move msg {
         .Net => {}
         .Window(i) => {
