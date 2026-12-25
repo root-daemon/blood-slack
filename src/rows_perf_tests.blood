@@ -1,0 +1,120 @@
+namespace slack
+
+// Cost of one live change in the open channel, end to end (the change, then sync).
+// Run with `BLOOD_SLACK_PERF=1 blood test -k "rows perf" --release --show-output`.
+
+fn median_us(mut v: Vec<u64>) -> f64 {
+    v.sort()
+    v[v.len() / 2].to_f64() / 1000.0
+}
+
+fn last_id(a: App) -> str {
+    let i = a.find("C1") ?? 0
+    a.chans[i].messages[a.chans[i].messages.len() - 1].id.clone()
+}
+
+fn mid_id(a: App) -> str {
+    let i = a.find("C1") ?? 0
+    a.chans[i].messages[a.chans[i].messages.len() / 2].id.clone()
+}
+
+fn one_change(mut a: App, kind: str, k: u64, n: u64) {
+    if kind == "reaction" { let id = last_id(a); a.set_reaction("C1", id, "fire", "U2", k % 2 == 0) }
+    else if kind == "reaction-mid" { let id = mid_id(a); a.set_reaction("C1", id, "fire", "U2", k % 2 == 0) }
+    else if kind == "new" { a.receive("C1", pmsg(n + 10 + k, if k % 3 == 0 { "U2" } else { "U3" })) }
+    else if kind == "edit" {
+        let i = a.find("C1") ?? 0
+        let m = a.chans[i].messages[a.chans[i].messages.len() - 1].clone()
+        a.apply(.Changed { id: "C1", message: Message { text: "edited $k ${m.text}", edited: true, ..m } })
+    }
+    else if kind == "delete" { let id = last_id(a); a.apply(.Deleted { id: "C1", ts: id }) }
+    else if kind == "delete-mid" { let id = mid_id(a); a.apply(.Deleted { id: "C1", ts: id }) }
+}
+
+fn change_cost(mut a: App, n: u64, kind: str, samples: u64) needs { std.sys.Stdio } {
+    let all: Vec<u64> = []
+    let syncs: Vec<u64> = []
+    for k in 0..samples {
+        let t0 = std.perf.now_ns()
+        one_change(mut a, kind, k, n)
+        let t1 = std.perf.now_ns()
+        a.sync()
+        let t2 = std.perf.now_ns()
+        all.push(t2 - t0)
+        syncs.push(t2 - t1)
+    }
+    std.sys.Stdio.eprintln("ROWS n=$n $kind: total ${median_us(mut all)} us, sync ${median_us(mut syncs)} us")
+}
+
+fn rows_perf_at(n: u64) needs { std.sys.Stdio } {
+    let a = big(n, 60, 200, 50)
+    for kind in ["reaction", "reaction-mid", "new", "edit", "delete", "delete-mid"] { change_cost(mut a, n, kind, 21) }
+}
+
+test "rows perf 200" { provide { std.sys.Host } { if perf_on() { rows_perf_at(200) } } }
+test "rows perf 1k" { provide { std.sys.Host } { if perf_on() { rows_perf_at(1000) } } }
+test "rows perf 10k" { provide { std.sys.Host } { if perf_on() { rows_perf_at(10000) } } }
+test "rows perf 50k" { provide { std.sys.Host } { if perf_on() { rows_perf_at(50000) } } }
+
+/// A busy workspace: 100 live events arrive before the next frame, then one sync.
+fn burst_cost(n: u64, spread: bool) needs { std.sys.Stdio } {
+    let a = big(n, 60, 200, 50)
+    let all: Vec<u64> = []
+    let syncs: Vec<u64> = []
+    let c = a.find("C1") ?? 0
+    let next = n + 10
+    for round in 0..9u64 {
+        let t0 = std.perf.now_ns()
+        for e in 0..100u64 {
+            // Channels are sorted again as messages arrive.
+            c = a.find("C1") ?? 0
+            let len = a.chans[c].messages.len()
+            if e % 10 < 6 {
+                // Reactions on recent messages, or anywhere when spread.
+                let k = if spread && e % 3 == 0 { (e * 7919 + round * 104729) % len } else { len - 1 - (e % 20) }
+                let id = a.chans[c].messages[k].id.clone()
+                a.set_reaction("C1", id, "fire", "U2", (e + round) % 2 == 0)
+            } else if e % 10 < 9 {
+                next += 1
+                a.receive("C1", pmsg(next, "U2"))
+            } else {
+                let m = a.chans[c].messages[len - 3].clone()
+                a.apply(.Changed { id: "C1", message: Message { text: "edited $round ${m.text}", edited: true, ..m } })
+            }
+        }
+        let t1 = std.perf.now_ns()
+        a.sync()
+        let t2 = std.perf.now_ns()
+        all.push(t2 - t0)
+        syncs.push(t2 - t1)
+    }
+    std.sys.Stdio.eprintln("ROWS burst of 100 n=$n ${if spread { "spread" } else { "recent" }}: total ${median_us(mut all)} us, sync ${median_us(mut syncs)} us")
+}
+
+/// Back online: the newest page of the open channel is loaded again.
+fn resync_cost(n: u64) needs { std.sys.Stdio } {
+    let a = big(n, 60, 200, 50)
+    let all: Vec<u64> = []
+    let c = a.find("C1") ?? 0
+    for round in 0..9u64 {
+        c = a.find("C1") ?? 0
+        let len = a.chans[c].messages.len()
+        let page: Vec<Message> = []
+        for k in len - 50..len { page.push(a.chans[c].messages[k].clone()) }
+        page.push(pmsg(n + 100 + round, "U2"))
+        let t0 = std.perf.now_ns()
+        a.apply(.ChannelLoaded { id: "C1", messages: page, counted: false, unread: 0, mentions: 0, last_read: "", has_older: false })
+        a.sync()
+        all.push(std.perf.now_ns() - t0)
+    }
+    std.sys.Stdio.eprintln("ROWS reconnect resync n=$n: ${median_us(mut all)} us")
+}
+
+test "rows perf burst" { provide { std.sys.Host } { if perf_on() {
+    burst_cost(10000, false)
+    burst_cost(10000, true)
+    burst_cost(50000, false)
+    burst_cost(50000, true)
+    resync_cost(10000)
+    resync_cost(50000)
+} } }
