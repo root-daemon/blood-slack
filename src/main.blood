@@ -5,7 +5,7 @@ namespace slack
 enum Win { Main }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, Bell, Mac, ui.WindowHost, ui.desktop.Host.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, Bell, NetWatch, Mac, ui.WindowHost, ui.desktop.Host.Live } {
         let fake = api_base() != API_BASE
         let folder = "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/${if fake { "local.blood-slack.test" } else { "local.blood-slack" }}"
         try {
@@ -60,6 +60,7 @@ fn network(o: Hub, service: str) needs { Net, std.tasks.Tasks, std.sys.Process }
         folder: o.folder.clone(), cache: o.cache.clone(), downloads: o.downloads.clone()
         roots: tls.TrustStore.system() ?? tls.TrustStore.new()
     }
+    NetWatch.start(if h.base == API_BASE { 0 } else { 1 })
     scope {
         let a = fork { connect(h) }
         let b = fork { live(h) }

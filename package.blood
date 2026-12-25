@@ -9,7 +9,7 @@ Package {
         macos: Link {
             c_sources: ["native/mac.m"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-deprecated-declarations"]
-            frameworks: ["AppKit", "Foundation", "QuartzCore", "UserNotifications"]
+            frameworks: ["AppKit", "Foundation", "Network", "QuartzCore", "UserNotifications"]
         }
     }
     deps: [

@@ -2,8 +2,10 @@
 // place on screen, and hiding instead of quitting when the window is closed.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <Network/Network.h>
 #import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
+#include <notify.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -258,3 +260,34 @@ void bs_mac_test_right(double x, double y) {
                                                  context:nil eventNumber:0 clickCount:1 pressure:1] atStart:NO];
     }
 }
+
+// -- The network --------------------------------------------------------------------------------
+
+static _Atomic uint64_t g_network_changes; // times the Mac joined or switched networks
+static nw_path_monitor_t g_monitor;
+
+// Starts counting the times the Mac gets onto a network, so waiting retries can go at once. The
+// first report is the network the app started on, which is no change. With `test`, the test
+// notification counts too, because the fake server's network going away is not the Mac's.
+void bs_mac_network_watch(int32_t test) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_t queue = dispatch_queue_create("local.blood-slack.network", DISPATCH_QUEUE_SERIAL);
+        g_monitor = nw_path_monitor_create();
+        __block nw_path_t last = nil;
+        nw_path_monitor_set_update_handler(g_monitor, ^(nw_path_t path) {
+            bool up = nw_path_get_status(path) == nw_path_status_satisfied;
+            bool was_up = last && nw_path_get_status(last) == nw_path_status_satisfied;
+            if (last && up && (!was_up || !nw_path_is_equal(last, path))) atomic_fetch_add(&g_network_changes, 1);
+            last = path;
+        });
+        nw_path_monitor_set_queue(g_monitor, queue);
+        nw_path_monitor_start(g_monitor);
+        if (test) {
+            int token;
+            notify_register_dispatch("local.blood-slack.test.network", &token, queue, ^(int t) { (void)t; atomic_fetch_add(&g_network_changes, 1); });
+        }
+    });
+}
+
+uint64_t bs_mac_network_changes(void) { return atomic_load(&g_network_changes); }
