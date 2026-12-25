@@ -1,0 +1,4 @@
+wait 12000
+open C7
+wait 6000
+quit

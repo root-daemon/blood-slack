@@ -219,7 +219,7 @@ test "the token only goes to Slack" {
     let q = std.sync.Channel.new<Cmd>(0)
     let u = std.sync.Channel.new<Update>(0)
     {
-        let h = Hub { dir, jobs: q, pictures: q, slow: q, updates: u, base: API_BASE, user_token: "", app_token: "", folder: "", cache: "", downloads: "" }
+        let h = Hub { dir, jobs: q, pictures: q, slow: q, files: q, updates: u, base: API_BASE, user_token: "", app_token: "", folder: "", cache: "", downloads: "" }
         assert h.is_trusted("https://files.slack.com/files-pri/T1-F1/a.png")
         for url in ["http://files.slack.com/a", "https://files.slack.com.evil.co/a", "https://evil.co/https://files.slack.com/", "https://avatars.slack-edge.com/a.png"] { assert !h.is_trusted(url) }
     }
@@ -296,4 +296,26 @@ test "long lists stop at their ends and old settings still load" {
     assert p.theme == 2 && p.display == "" && p.w == 900.0
     assert token_in("app: xapp-1-A123-456-abcdef\nxoxp-111-222-333-abc", "xoxp-") == "xoxp-111-222-333-abc"
     assert token_in("xoxb-111-222-333-abc", "xoxp-") == ""
+}
+
+test "file transfers have their own queue, so a long one never holds up a click" {
+    let dir = std.sync.Mutex.new(Dir {})
+    let q = std.sync.Channel.new<Cmd>(0)
+    let f = std.sync.Channel.new<Cmd>(0)
+    let u = std.sync.Channel.new<Update>(0)
+    {
+        let h = Hub { dir, jobs: q, pictures: q, slow: q, files: f, updates: u, base: API_BASE, user_token: "", app_token: "", folder: "", cache: "", downloads: "" }
+        h.send(.UploadFiles { files: [.Path("/x/a.bin")], message: Outgoing { channel_id: "C1", text: "" } })
+        h.send(.Download { url: "https://files.slack.com/a", name: "a.bin" })
+        h.send(.OpenChannel { id: "C1" })
+        h.send(.Send { temp_id: "t1", message: Outgoing { channel_id: "C1", text: "hi" } })
+        assert f.len() == 2
+        assert q.len() == 2
+        assert (f.try_recv() is .Ok(.UploadFiles { .. }))
+        assert (q.try_recv() is .Ok(.OpenChannel { .. }))
+    }
+    std.sync.Channel.release(move q)
+    std.sync.Channel.release(move f)
+    std.sync.Channel.release(move u)
+    let _ = std.sync.Mutex.into_inner(move dir)
 }

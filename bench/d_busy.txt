@@ -1,0 +1,13 @@
+wait 4000
+open C1
+wait 2000
+download
+attach @FILE
+key enter
+wait 3000
+open C29
+wait 3000
+type hello while busy
+key enter
+wait 400000
+quit

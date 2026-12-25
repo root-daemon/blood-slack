@@ -28,13 +28,14 @@ fn run(folder: str) -> u8 needs { Net, Mac, std.sys.Stdio, std.sys.Env, std.task
     let jobs = std.sync.Channel.new<Cmd>(0)
     let pictures = std.sync.Channel.new<Cmd>(0)
     let slow = std.sync.Channel.new<Cmd>(0)
+    let files = std.sync.Channel.new<Cmd>(0)
     let updates = std.sync.Channel.new<Update>(0)
     std.sys.Process.ignore_sigpipe()
     let user_token = std.sys.Env.var("SLACK_USER_TOKEN") ?? ""
     let app_token = std.sys.Env.var("SLACK_APP_TOKEN") ?? ""
     scope {
         let cache = "$home/Library/Caches/${if base == API_BASE { "local.blood-slack" } else { "local.blood-slack.test" }}"
-        let h = Hub { dir, jobs, pictures, slow, updates, base, user_token, app_token, folder: folder.clone(), cache, downloads: "$home/Downloads" }
+        let h = Hub { dir, jobs, pictures, slow, files, updates, base, user_token, app_token, folder: folder.clone(), cache, downloads: "$home/Downloads" }
         let net = fork { network(h, service) }
         let script = std.sys.Env.var("BLOOD_SLACK_DRIVE") ?? ""
         let steps: Vec<str> = if h.base == API_BASE || script == "" { [] } else { (std.sys.Fs.read_text(script) ?? "").lines() }
@@ -46,6 +47,7 @@ fn run(folder: str) -> u8 needs { Net, Mac, std.sys.Stdio, std.sys.Env, std.task
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move pictures)
     std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move files)
     std.sync.Channel.release(move updates)
     let _ = std.sync.Mutex.into_inner(move dir)
     0
@@ -54,7 +56,7 @@ fn run(folder: str) -> u8 needs { Net, Mac, std.sys.Stdio, std.sys.Env, std.task
 /// Reads the tokens, which takes the Keychain a moment, then runs the network threads.
 fn network(o: Hub, service: str) needs { Net, std.tasks.Tasks, std.sys.Process } {
     let h = Hub {
-        dir: o.dir, jobs: o.jobs, pictures: o.pictures, slow: o.slow, updates: o.updates, base: o.base.clone()
+        dir: o.dir, jobs: o.jobs, pictures: o.pictures, slow: o.slow, files: o.files, updates: o.updates, base: o.base.clone()
         user_token: if o.user_token != "" { o.user_token.clone() } else { keychain_get(service, "user-token") }
         app_token: if o.app_token != "" { o.app_token.clone() } else { keychain_get(service, "app-token") }
         folder: o.folder.clone(), cache: o.cache.clone(), downloads: o.downloads.clone()
@@ -65,11 +67,16 @@ fn network(o: Hub, service: str) needs { Net, std.tasks.Tasks, std.sys.Process }
         let b = fork { live(h) }
         let c = fork { work(h, h.jobs) }
         let d = fork { work(h, h.jobs) }
+        // Two, so an upload does not wait for a download.
+        let e = fork { work(h, h.files) }
+        let f = fork { work(h, h.files) }
         work(h, h.pictures)
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
         std.tasks.Task.join_ok(move c)
         std.tasks.Task.join_ok(move d)
+        std.tasks.Task.join_ok(move e)
+        std.tasks.Task.join_ok(move f)
     }
 }
 
@@ -146,8 +153,9 @@ fn title_of(a: App) -> str {
 
 /// Everything between two frames: takes network updates in, hands work out, keeps rows and
 /// pictures current. True when the window has to be drawn again.
-fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs { Net, Mac, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs { Net, Mac, std.sys.Process, ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Stdio } {
     let changed = false
+    let bench = bench_on(h)
     let dropped: Vec<ui.ImageId> = []
     loop {
         match h.updates.try_recv() {
@@ -162,7 +170,10 @@ fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs 
                         }
                         a.pics.insert(url, pic)
                     }
-                    other => a.apply(other)
+                    other => {
+                        if bench { bench_update(other) }
+                        a.apply(other)
+                    }
                 }
             }
             .Err(_) => break
@@ -184,9 +195,44 @@ fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs 
     a.want_pictures()
     a.evict(mut dropped)
     if dropped.len() > 0 { let _ = r.with_window(.Main) { mut sh => for id in dropped { sh.release_image(id) } } }
-    for c in move std.mem.take(mut a.out) { h.send(c) }
+    for c in move std.mem.take(mut a.out) { if bench { bench_cmd(c) }; h.send(c) }
     for f in move std.mem.take(mut a.fx) { a.perform(h, f, mut r) }
     changed
+}
+
+/// Only against a test server, so message text from real Slack is never printed.
+fn bench_on(h: Hub) -> bool needs { std.sys.Env } { h.base != API_BASE && (std.sys.Env.var("BLOOD_SLACK_BENCH") ?? "") == "1" }
+
+fn bench_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Timing lines for bench scripts: `BENCH <wall ms> <what>`.
+fn bench_update(u: Update) needs { std.sys.Clock, std.sys.Stdio } {
+    let line = match u {
+        .ChannelLoaded { id, messages, .. } => "loaded $id ${messages.len()}"
+        .OlderLoaded { id, messages, has_older } => "older $id ${messages.len()} $has_older"
+        .Received { id, message } => "received $id ${message.text}"
+        .Sent { id, temp_id, .. } => "sent $id $temp_id"
+        .SendFailed { id, error, .. } => "sendfailed $id $error"
+        .Downloaded(p) => "downloaded $p"
+        .Info(t) => "info $t"
+        .Error(t) => "error $t"
+        .Online => "online"
+        .Offline => "offline"
+        _ => ""
+    }
+    if line != "" { std.sys.Stdio.eprintln("BENCH ${bench_ms()} $line") }
+}
+
+fn bench_cmd(c: Cmd) needs { std.sys.Clock, std.sys.Stdio } {
+    let line = match c {
+        .OpenChannel { id } => "cmd open $id"
+        .LoadOlder { id, .. } => "cmd older $id"
+        .Send { temp_id, .. } => "cmd send $temp_id"
+        .UploadFiles { .. } => "cmd upload"
+        .Download { .. } => "cmd download"
+        _ => ""
+    }
+    if line != "" { std.sys.Stdio.eprintln("BENCH ${bench_ms()} $line") }
 }
 
 fn App.perform(mut a: App, h: Hub, move f: Fx, mut r: ui.app.Runner<Win, Msg>) needs { Net, Mac, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
