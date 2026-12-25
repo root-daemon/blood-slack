@@ -437,7 +437,7 @@ pub fn App.apply(mut a: App, move u: Update) {
             let icon = if w.icon == "" { a.space.icon.clone() } else { w.icon.clone() }
             a.space = Workspace { icon, ..w }
         }
-        .Synced { me, users, channels } => a.apply_sync(me, users, channels)
+        .Synced { me, users, channels, complete } => a.apply_sync(me, users, channels, complete)
         .Online => {
             a.online = true
             // Pictures that failed while offline deserve another try.
@@ -585,7 +585,9 @@ pub fn App.apply(mut a: App, move u: Update) {
     }
 }
 
-fn App.apply_sync(mut a: App, move me: str, move users: Map<str, User>, move channels: Vec<Conversation>) {
+/// An early (not `complete`) sync shows the sidebar but is neither saved nor used for presence; the
+/// complete one that follows replaces it. Both carry every conversation, so both select the same one.
+fn App.apply_sync(mut a: App, move me: str, move users: Map<str, User>, move channels: Vec<Conversation>, complete: bool) {
     a.me = me
     let online: Set<str> = Set.new()
     for u in a.users.values_view() { if u.online { let _ = online.insert(u.id.clone()) } }
@@ -611,6 +613,7 @@ fn App.apply_sync(mut a: App, move me: str, move users: Map<str, User>, move cha
         let first = a.chans[0].id.clone()
         if a.find(last) is .Some(_) { a.select(last) } else { a.select(first) }
     }
+    if !complete { return }
     a.poll_presence()
     a.fx.push(.SaveSnapshot)
 }
