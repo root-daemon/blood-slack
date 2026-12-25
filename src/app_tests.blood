@@ -297,3 +297,100 @@ test "long lists stop at their ends and old settings still load" {
     assert token_in("app: xapp-1-A123-456-abcdef\nxoxp-111-222-333-abc", "xoxp-") == "xoxp-111-222-333-abc"
     assert token_in("xoxb-111-222-333-abc", "xoxp-") == ""
 }
+
+fn feed_rows() -> ui.Id { panes().child("stage").child("conversation").child("feed").child("wheel").child("rows") }
+
+/// A conversation whose last message is `text`, drawn in a scene that follows the bottom.
+fn long_message(text: str) -> (App, ui.Scene<Msg>, u64) {
+    let a = sample()
+    a.chans[0].messages.push(msg("90000.0", 90000.0, "U2", text))
+    a.relay = true
+    a.dirty = true
+    a.sync()
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let r = a.feed.rows.find_index({ r => r.kind is .Message && r.ix == 60 }) ?? 0
+    (a, w, r)
+}
+
+/// Every line of part `k` that shows in the window is drawn where the full block would draw it,
+/// and lines far outside the window are not drawn at all.
+fn lines_in_place(w: ui.Scene<Msg>, block: ui.Id, n: u64, h: f32, pad: f32) -> u64 {
+    let win = w.rect_of(panes().child("stage").child("conversation").child("feed").child("wheel")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let b = w.rect_of(block) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let drawn: u64 = 0
+    for i in 0..n {
+        let y = b.y + pad + i.to_f32() * h
+        let line = w.rect_of(block.index(i))
+        if y < win.y + win.h && y + h > win.y {
+            let r = line ?? ui.Rect.new(0.0, -1.0, 0.0, 0.0)
+            assert (r.y - y).abs() < 0.01 && (r.h - h).abs() < 0.01
+        }
+        if y + h < win.y - 5.0 * h || y > win.y + win.h + 5.0 * h { assert line is .None }
+        if line is .Some(_) { drawn += 1 }
+    }
+    drawn
+}
+
+fn wheel(mut w: ui.Scene<Msg>, mut a: App, dy: f32) {
+    let (x, y) = center(w, panes().child("stage").child("conversation").child("feed").child("wheel"))
+    w.input_with(mut a, .Wheel { x, y, dy }, draw, on)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+}
+
+test "long code and text blocks draw only the lines near the window, in their places" {
+    let code = "```\n${std.text.join([("line $i") for i in 0..300u64], "\n")}\n```"
+    let (a, w, r) = long_message(code)
+    let k = a.feed.rows[r].parts.find_index({ p => p.kind is .Code { .. } }) ?? 0
+    let block = feed_rows().child("m").index(r).child("row").child("b").child("p").index(k).child("c")
+    assert (w.rect_of(block) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)).h == 300.0 * 19.0 + 16.0
+    // Following the bottom, then in the middle, then at the top of the block.
+    let drawn = lines_in_place(w, block, 300, 19.0, 8.0)
+    assert drawn > 30 && drawn < 70 && w.rect_of(block.index(299)) is .Some(_) && w.rect_of(block.index(0)) is .None
+    wheel(mut w, mut a, -3000.0)
+    drawn = lines_in_place(w, block, 300, 19.0, 8.0)
+    assert drawn > 30 && drawn < 70 && w.rect_of(block.index(299)) is .None && w.rect_of(block.index(0)) is .None
+    wheel(mut w, mut a, -100000.0)
+    let r0 = a.feed.rows.find_index({ r => r.kind is .Message && r.ix == 60 }) ?? 0
+    assert r0 == r
+    wheel(mut w, mut a, 3000.0 + 60.0 * 40.0)
+    drawn = lines_in_place(w, block, 300, 19.0, 8.0)
+    assert drawn > 0 && w.rect_of(block.index(299)) is .None
+
+    // Plain text lines the same way.
+    let text = std.text.join([("word $i") for i in 0..300u64], "\n")
+    let (b, v, s) = long_message(text)
+    let j = b.feed.rows[s].parts.find_index({ p => p.kind is .Text { .. } }) ?? 0
+    let body = feed_rows().child("m").index(s).child("row").child("b").child("p").index(j).child("t")
+    drawn = lines_in_place(v, body, 300, LINE_H, 0.0)
+    assert drawn > 30 && drawn < 60 && v.rect_of(body.index(299)) is .Some(_) && v.rect_of(body.index(0)) is .None
+    wheel(mut v, mut b, -3000.0)
+    drawn = lines_in_place(v, body, 300, LINE_H, 0.0)
+    assert drawn > 30 && drawn < 60 && v.rect_of(body.index(299)) is .None && v.rect_of(body.index(0)) is .None
+}
+
+/// Halfway down line `i` of a code block right under the author line (20 + 4 pt), past its 8 pt padding.
+fn code_mid(i: u64) -> f32 { 24.0 + 8.0 + i.to_f32() * 19.0 + 9.0 }
+
+test "a selection over code lines that are not drawn copies every line" {
+    let lines = [("line $i") for i in 0..300u64]
+    let (a, w, r) = long_message("```\n${std.text.join(lines, "\n")}\n```")
+    wheel(mut w, mut a, -3000.0)
+    assert w.rect_of(feed_rows().child("m").index(r).child("row").child("b").child("p").index(1).child("c").index(0)) is .None
+    a.update(.SelectFrom { ts: "90000.0", thread: false, row: r, x: 0.0, y: code_mid(0), clicks: 1 })
+    a.update(.SelectTo { row: r, x: 0.0, y: 1.0e6 })
+    a.update(.SelectDone)
+    assert a.selected() == std.text.join(lines, "\n")
+    a.update(.Key { pane: .Main, key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+    let copied = ""
+    for f in a.fx { if f is .Copy(t) { copied = t.clone() } }
+    assert copied == std.text.join(lines, "\n")
+    // From the middle of one culled line to the middle of another, and a double click on one.
+    a.update(.SelectFrom { ts: "90000.0", thread: false, row: r, x: 8.0 + 2.0 * 8.0, y: code_mid(3), clicks: 1 })
+    a.update(.SelectTo { row: r, x: 8.0 + 6.0 * 8.0, y: code_mid(250) })
+    assert a.selected() == "ne 3\n${std.text.join(lines[4..250].to_vec(), "\n")}\nline 2"
+    a.update(.SelectFrom { ts: "90000.0", thread: false, row: r, x: 8.0 + 8.0, y: code_mid(10), clicks: 2 })
+    assert a.selected() == "line"
+}
