@@ -366,3 +366,232 @@ test "a thread change no one noted is caught and every thread row made again" {
     a.sync()
     assert a.healed == healed + 1 && thread_rows_differ(mut a) == ""
 }
+
+// The thread pane scrolled into a long thread: each kind of change, taken the short way, must
+// leave the same rows at the same places and the same scroll as making every row again.
+
+/// A thread of 80 replies under channel message 30, scrolled down into the middle.
+fn mid_thread() -> App {
+    let a = sample()
+    let clock: u64 = 100000
+    open_loaded(mut a, mut clock, 30, 80)
+    a.sync()
+    a.update(.Scroll { thread: true, dy: 1500.0 })
+    a.sync()
+    a
+}
+
+/// The Slack time of reply `r` in `mid_thread` (reply `r` is `a.replies[r + 1]`).
+fn mid_reply_ts(r: u64) -> u64 {
+    let t: u64 = 100000
+    for j in 0..r + 1 { t += 1 + j % 400 }
+    t
+}
+
+/// The first reply row on screen in the thread pane.
+fn first_shown_reply(a: App) -> u64 {
+    let r = a.thread.list.anchor.row
+    while r < a.thread.rows.len() && (r < 2 || !(a.thread.rows[r].kind is .Message)) { r += 1 }
+    r
+}
+
+/// The reply that thread row `r` shows.
+fn reply_at(a: App, r: u64) -> str { a.replies[a.thread.rows[r].ix].id.clone() }
+
+/// Where the row for reply `id` is on screen; -1 when it has none.
+fn reply_y(a: App, id: str) -> i64 {
+    let at = a.thread.rows.find_index({ x => x.kind is .Message && a.replies[x.ix].id == id }) ?? return -1
+    a.thread.list.rows.top(at) - a.thread.list.offset()
+}
+
+/// The same rows, at the same places, with the same scroll in `f` as in the thread pane.
+fn thread_same_as(a: App, f: Feed) -> str {
+    if f.rows.len() != a.thread.rows.len() { return "${a.thread.rows.len()} thread rows, want ${f.rows.len()}" }
+    for r in 0..f.rows.len() {
+        if f.rows[r].key != a.thread.rows[r].key { return "thread row $r key differs" }
+        if f.list.rows.top(r) != a.thread.list.rows.top(r) { return "thread row $r at ${a.thread.list.rows.top(r)}, want ${f.list.rows.top(r)}" }
+    }
+    if f.list.offset() != a.thread.list.offset() { return "thread offset ${a.thread.list.offset()}, want ${f.list.offset()}" }
+    ""
+}
+
+/// Every thread row made again from `before` the old way.
+fn thread_rebuilt(mut a: App, move before: Feed) -> Feed {
+    let f = before
+    let rows = a.make_rows(true, RIGHT_W, f.rows.clone())
+    f.put(rows)
+    f
+}
+
+/// Takes the short way for the noted thread changes and checks it against the old way.
+fn thread_splice_differs(mut a: App, move before: Feed) -> str {
+    if a.dirty || a.touched_replies.len() == 0 { return "nothing noted for the short way" }
+    if !a.patch_thread_rows() { return "the short way was not taken" }
+    a.touched_replies.clear()
+    let healed = a.healed
+    a.sync()
+    if a.healed != healed { return "thread rows healed after the short way" }
+    let f = thread_rebuilt(mut a, move before)
+    let d = thread_same_as(a, f)
+    if d != "" { return d }
+    thread_rows_differ(mut a)
+}
+
+/// The short way must refuse; then the frame must match the old way.
+fn thread_full_differs(mut a: App, move before: Feed) -> str {
+    if !a.dirty && a.patch_thread_rows() { return "the short way was taken" }
+    let f = thread_rebuilt(mut a, move before)
+    a.sync()
+    let d = thread_same_as(a, f)
+    if d != "" { return d }
+    thread_rows_differ(mut a)
+}
+
+test "thread scrolled: reactions on the reply being read and one below keep it in place" {
+    let a = mid_thread()
+    assert !a.thread.stick && a.thread.list.anchor.row > 5
+    let r = first_shown_reply(a)
+    let mid = reply_at(a, r + 1)
+    let y = reply_y(a, mid)
+    let before = a.thread.clone()
+    a.apply(.ReactionChanged { id: "C1", ts: reply_at(a, r), kind: "tada", user: "U2", added: true })
+    a.apply(.ReactionChanged { id: "C1", ts: reply_at(a, r + 3), kind: "eyes", user: "U2", added: true })
+    let d = thread_splice_differs(mut a, move before)
+    assert d == ""
+    assert reply_y(a, mid) == y
+}
+
+test "thread scrolled: edits on the reply being read and one below keep it in place" {
+    let a = mid_thread()
+    let r = first_shown_reply(a)
+    let mid = reply_at(a, r + 1)
+    let y = reply_y(a, mid)
+    let before = a.thread.clone()
+    for at in [r, r + 2] {
+        let k = a.thread.rows[at].ix
+        let m = a.replies[k].clone()
+        a.apply(.Changed { id: "C1", message: Message { text: "edited, now a much longer line of text that wraps over more than one line in the thread pane for sure ${m.text}", edited: true, ..m } })
+    }
+    let d = thread_splice_differs(mut a, move before)
+    assert d == ""
+    assert reply_y(a, mid) == y
+}
+
+test "thread scrolled: a reply added above the screen keeps what is being read in place" {
+    let a = mid_thread()
+    let r = first_shown_reply(a)
+    assert a.thread.rows[r].ix > 6
+    let read = reply_at(a, r)
+    let y = reply_y(a, read)
+    let before = a.thread.clone()
+    // Late, between replies 3 and 4.
+    let t = mid_reply_ts(3) + 1
+    let parent = a.replies[0].id.clone()
+    a.apply(.Received { id: "C1", message: Message { parent_id: parent, ..msg("$t.000200", t.to_f64(), "U3", "late reply that wraps over more than one line in the thread pane for sure, and then some") } })
+    assert a.replies[5].id == "$t.000200"
+    let d = thread_splice_differs(mut a, move before)
+    assert d == ""
+    assert reply_y(a, read) == y
+}
+
+test "thread scrolled: a reply added below the screen keeps what is being read in place" {
+    let a = mid_thread()
+    let read = reply_at(a, first_shown_reply(a))
+    let y = reply_y(a, read)
+    let before = a.thread.clone()
+    let t = mid_reply_ts(79) + 10
+    let parent = a.replies[0].id.clone()
+    a.apply(.Received { id: "C1", message: Message { parent_id: parent, ..msg("$t.000200", t.to_f64(), "U2", "new reply that wraps over more than one line in the thread pane for sure, and then some") } })
+    let d = thread_splice_differs(mut a, move before)
+    assert d == ""
+    assert reply_y(a, read) == y
+}
+
+test "thread scrolled: replies deleted above, on and below the screen match making every row" {
+    let a = mid_thread()
+    // Above the screen.
+    let r = first_shown_reply(a)
+    let read = reply_at(a, r)
+    let y = reply_y(a, read)
+    let before = a.thread.clone()
+    a.apply(.Deleted { id: "C1", ts: a.replies[3].id.clone() })
+    let d = thread_splice_differs(mut a, move before)
+    assert d == ""
+    assert reply_y(a, read) == y
+    // The reply being read, and the one after it.
+    let r = first_shown_reply(a)
+    let before = a.thread.clone()
+    a.apply(.Deleted { id: "C1", ts: reply_at(a, r) })
+    a.apply(.Deleted { id: "C1", ts: reply_at(a, r + 1) })
+    let d = thread_splice_differs(mut a, move before)
+    assert d == ""
+    // Below the screen, the last reply.
+    let read = reply_at(a, first_shown_reply(a))
+    let y = reply_y(a, read)
+    let before = a.thread.clone()
+    a.apply(.Deleted { id: "C1", ts: a.replies[a.replies.len() - 1].id.clone() })
+    let d = thread_splice_differs(mut a, move before)
+    assert d == ""
+    assert reply_y(a, read) == y
+}
+
+test "thread scrolled: switching threads with changes noted makes every row of the new one" {
+    let a = mid_thread()
+    let clock: u64 = 300000
+    let old_parent = a.replies[0].id.clone()
+    let old_reply = a.replies[10].clone()
+    // Noted for the old thread, then another opens before the next frame.
+    a.apply(.ReactionChanged { id: "C1", ts: old_reply.id.clone(), kind: "tada", user: "U2", added: true })
+    assert a.touched_replies.len() > 0
+    open_loaded(mut a, mut clock, 40, 30)
+    assert a.replies[0].id != old_parent
+    let before = a.thread.clone()
+    let d = thread_full_differs(mut a, move before)
+    assert d == ""
+    // Late news of the old thread: its replies loaded, a reply edited. Neither touches these rows.
+    a.update(.Scroll { thread: true, dy: 400.0 })
+    a.sync()
+    a.apply(.ThreadLoaded { id: "C1", parent: .None, parent_id: old_parent.clone(), replies: [old_reply.clone()] })
+    a.apply(.Changed { id: "C1", message: Message { text: "edited elsewhere", edited: true, ..old_reply } })
+    // A reaction in the new one in the same frame takes the short way.
+    let r = first_shown_reply(a)
+    a.apply(.ReactionChanged { id: "C1", ts: reply_at(a, r), kind: "eyes", user: "U2", added: true })
+    let before = a.thread.clone()
+    let d = thread_splice_differs(mut a, move before)
+    assert d == ""
+    // Thread switched and switched back before a frame.
+    a.apply(.ReactionChanged { id: "C1", ts: reply_at(a, first_shown_reply(a)), kind: "tada", user: "U2", added: true })
+    let back = a.replies[0].id.clone()
+    a.open_thread(old_parent)
+    a.open_thread(back)
+    let before = a.thread.clone()
+    let d = thread_full_differs(mut a, move before)
+    assert d == "" && a.touched_replies.len() == 0
+}
+
+test "thread scrolled: a change to the first message makes every thread row again" {
+    let a = mid_thread()
+    let r = first_shown_reply(a)
+    let read = reply_at(a, r)
+    // Below the reacted reply and unchanged, so it holds still as it always has.
+    let mid = reply_at(a, r + 1)
+    let y = reply_y(a, mid)
+    // Edited, with a reaction on a reply on screen in the same frame.
+    let before = a.thread.clone()
+    let p = a.replies[0].clone()
+    a.apply(.Changed { id: "C1", message: Message { text: "the first message, edited to wrap over more than one line in the thread pane for sure", edited: true, ..p } })
+    a.apply(.ReactionChanged { id: "C1", ts: read.clone(), kind: "tada", user: "U2", added: true })
+    let d = thread_full_differs(mut a, move before)
+    assert d == ""
+    // Reacted to.
+    let before = a.thread.clone()
+    a.apply(.ReactionChanged { id: "C1", ts: a.replies[0].id.clone(), kind: "eyes", user: "U2", added: true })
+    let d = thread_full_differs(mut a, move before)
+    assert d == ""
+    assert reply_y(a, mid) == y
+    // Deleted while open: the first reply becomes the first row.
+    let before = a.thread.clone()
+    a.apply(.Deleted { id: "C1", ts: a.replies[0].id.clone() })
+    let d = thread_full_differs(mut a, move before)
+    assert d == ""
+}
