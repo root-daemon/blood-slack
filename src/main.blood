@@ -146,8 +146,9 @@ fn title_of(a: App) -> str {
 
 /// Everything between two frames: takes network updates in, hands work out, keeps rows and
 /// pictures current. True when the window has to be drawn again.
-fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs { Net, Mac, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs { Net, Mac, std.sys.Process, ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Stdio } {
     let changed = false
+    let bench = bench_on(h)
     let dropped: Vec<ui.ImageId> = []
     loop {
         match h.updates.try_recv() {
@@ -162,7 +163,10 @@ fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs 
                         }
                         a.pics.insert(url, pic)
                     }
-                    other => a.apply(other)
+                    other => {
+                        if bench { bench_update(other) }
+                        a.apply(other)
+                    }
                 }
             }
             .Err(_) => break
@@ -184,9 +188,44 @@ fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs 
     a.want_pictures()
     a.evict(mut dropped)
     if dropped.len() > 0 { let _ = r.with_window(.Main) { mut sh => for id in dropped { sh.release_image(id) } } }
-    for c in move std.mem.take(mut a.out) { h.send(c) }
+    for c in move std.mem.take(mut a.out) { if bench { bench_cmd(c) }; h.send(c) }
     for f in move std.mem.take(mut a.fx) { a.perform(h, f, mut r) }
     changed
+}
+
+/// Only against a test server, so message text from real Slack is never printed.
+fn bench_on(h: Hub) -> bool needs { std.sys.Env } { h.base != API_BASE && (std.sys.Env.var("BLOOD_SLACK_BENCH") ?? "") == "1" }
+
+fn bench_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Timing lines for bench scripts: `BENCH <wall ms> <what>`.
+fn bench_update(u: Update) needs { std.sys.Clock, std.sys.Stdio } {
+    let line = match u {
+        .ChannelLoaded { id, messages, .. } => "loaded $id ${messages.len()}"
+        .OlderLoaded { id, messages, has_older } => "older $id ${messages.len()} $has_older"
+        .Received { id, message } => "received $id ${message.text}"
+        .Sent { id, temp_id, .. } => "sent $id $temp_id"
+        .SendFailed { id, error, .. } => "sendfailed $id $error"
+        .Downloaded(p) => "downloaded $p"
+        .Info(t) => "info $t"
+        .Error(t) => "error $t"
+        .Online => "online"
+        .Offline => "offline"
+        _ => ""
+    }
+    if line != "" { std.sys.Stdio.eprintln("BENCH ${bench_ms()} $line") }
+}
+
+fn bench_cmd(c: Cmd) needs { std.sys.Clock, std.sys.Stdio } {
+    let line = match c {
+        .OpenChannel { id } => "cmd open $id"
+        .LoadOlder { id, .. } => "cmd older $id"
+        .Send { temp_id, .. } => "cmd send $temp_id"
+        .UploadFiles { .. } => "cmd upload"
+        .Download { .. } => "cmd download"
+        _ => ""
+    }
+    if line != "" { std.sys.Stdio.eprintln("BENCH ${bench_ms()} $line") }
 }
 
 fn App.perform(mut a: App, h: Hub, move f: Fx, mut r: ui.app.Runner<Win, Msg>) needs { Net, Mac, std.sys.Process, ui.WindowHost, ui.desktop.Host } {

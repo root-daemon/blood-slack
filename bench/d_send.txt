@@ -1,0 +1,23 @@
+wait 4000
+open C1
+wait 3000
+type one
+key enter
+wait 3000
+type quick 1
+key enter
+wait 50
+type quick 2
+key enter
+wait 50
+type quick 3
+key enter
+wait 50
+type quick 4
+key enter
+wait 50
+type quick 5
+key enter
+wait 50
+wait 4000
+quit

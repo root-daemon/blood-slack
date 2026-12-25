@@ -1,0 +1,9 @@
+wait 4000
+open C1
+wait 2000
+download
+wait 2000
+attach @FILE
+key enter
+wait 60000
+quit

@@ -3,7 +3,7 @@ namespace slack
 
 /// One step per line: `wait MS`, `open ID`, `scroll PX`, `type TEXT`, `key [cmd+shift+opt+]NAME`,
 /// `wheel X Y DY`, `move X Y`, `click X Y`, `drag X Y DX DY`, `right X Y`, `drop X Y PATH` (these go
-/// through the window's own event queue), `dump`, `pop NAME`, `thread N` / `menu N` (the Nth message from the end), `msg NAME`, `quit`.
+/// through the window's own event queue), `dump`, `pop NAME`, `thread N` / `menu N` (the Nth message from the end), `msg NAME`, `attach PATH`, `download` (the newest file in the open conversation), `quit`.
 pub struct Drive { steps: Vec<str> = [], at: u64 = 0, due: u64 = 0, events: Vec<str> = [] }
 
 fn key_named(s: str) -> ui.KeyIn {
@@ -59,6 +59,13 @@ pub fn Drive.step(mut d: Drive, mut a: App, now_ms: u64) -> bool {
         } else if name == "view" { let f = a.files; if f.len() > 0 { a.update(.File(f[0].clone())) } }
         else if name == "notified" { a.update(.Notified("${a.active}|${a.nth(n)}|")) }
         else if " wheel move click drag right drop dump ".contains(" $name ") { d.events.push(s) }
+        else if name == "attach" { a.update(.Dropped { files: [rest], x: 0.0 }) }
+        else if name == "download" {
+            let i = a.find(a.active) ?? continue
+            let f: Option<FileInfo> = .None
+            for m in a.chans[i].messages { if m.files.len() > 0 { f = .Some(m.files[0].clone()) } }
+            if move f is .Some(x) { a.update(.Download(x)) }
+        }
         else if name == "quit" { a.fx.push(.Quit) }
     }
     did
