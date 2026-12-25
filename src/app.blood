@@ -1285,7 +1285,7 @@ pub fn App.sync(mut a: App) {
 }
 
 pub fn composer_h(f: Fonts, c: Composer, width: f32) -> f32 {
-    let lines = box_lines(f, c.box.text, TEXT, width).len()
+    let lines = c.box.line_count(f, width)
     let shown = std.num.min(lines, 10).to_f32()
     let h: f32 = 16.0 + shown * LINE_H + 40.0 + 28.0
     if c.uploads.len() > 0 { h += 34.0 }
@@ -1295,6 +1295,7 @@ pub fn composer_h(f: Fonts, c: Composer, width: f32) -> f32 {
 
 fn App.feed_h(mut a: App) -> f32 {
     a.main.width = a.stage_w() - 40.0 - 26.0
+    a.main.box.rewrap(a.fonts, a.main.width)
     let h = a.h - 40.0 - 4.0 - 49.0 - composer_h(a.fonts, a.main, a.main.width)
     if a.bookmarks.get_view_str(a.active) is .Some(b) { if b.len() > 0 { h -= 32.0 } }
     if a.find(a.active) is .Some(i) { if a.chans[i].huddle() is .Some(_) { h -= 40.0 } }
@@ -1303,6 +1304,7 @@ fn App.feed_h(mut a: App) -> f32 {
 
 fn App.thread_h(mut a: App) -> f32 {
     a.reply.width = RIGHT_W - 24.0 - 26.0
+    a.reply.box.rewrap(a.fonts, a.reply.width)
     let h = a.h - 40.0 - 4.0 - 49.0 - composer_h(a.fonts, a.reply, a.reply.width) - 26.0
     if h < 60.0 { 60.0 } else { h }
 }

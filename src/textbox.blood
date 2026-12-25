@@ -16,6 +16,31 @@ pub struct TextBox {
     typing: bool = false
     /// Bumped on every change, so the view knows when to redraw.
     rev: u64 = 0
+    /// Bumped only when `text` changes.
+    tv: u64 = 0
+    /// `box_lines` of the text, kept while text, width and fonts stay the same.
+    wrap: Wrap = Wrap {}
+}
+
+struct Wrap { lines: Vec<TextLine> = [], tv: u64 = 0, len: u64 = 0, width: f32 = -1.0, fonts: FontStamp = FontStamp { gen: 0, ascii: 0, wide: 0 } }
+
+fn TextBox.wrap_fresh(t: TextBox, f: Fonts, width: f32) -> bool {
+    t.wrap.width == width && t.wrap.tv == t.tv && t.wrap.len == t.text.len() && t.wrap.fonts == f.stamp()
+}
+
+/// Wraps the text for `width` again only when the text, the width or the fonts changed.
+pub fn TextBox.rewrap(mut t: TextBox, f: Fonts, width: f32) {
+    if t.wrap_fresh(f, width) { return }
+    t.wrap = Wrap { lines: box_lines(f, t.text, TEXT, width), tv: t.tv, len: t.text.len(), width, fonts: f.stamp() }
+}
+
+/// The visual lines, from the cache when it is still right.
+pub fn TextBox.lines(t: TextBox, f: Fonts, width: f32) -> Vec<TextLine> {
+    if t.wrap_fresh(f, width) { t.wrap.lines.clone() } else { box_lines(f, t.text, TEXT, width) }
+}
+
+pub fn TextBox.line_count(t: TextBox, f: Fonts, width: f32) -> u64 {
+    if t.wrap_fresh(f, width) { t.wrap.lines.len() } else { box_lines(f, t.text, TEXT, width).len() }
 }
 
 pub fn TextBox.set(mut t: TextBox, text: str) {
@@ -27,6 +52,7 @@ pub fn TextBox.set(mut t: TextBox, text: str) {
     t.marked = ""
     t.typing = false
     t.rev += 1
+    t.tv += 1
 }
 
 pub fn TextBox.selection(t: TextBox) -> (u64, u64) {
@@ -45,6 +71,7 @@ pub fn TextBox.replace(mut t: TextBox, from: u64, to: u64, with: str) {
     t.caret = from + clean.len()
     t.anchor = t.caret
     t.rev += 1
+    t.tv += 1
 }
 
 pub fn TextBox.insert(mut t: TextBox, s: str) {
@@ -148,6 +175,7 @@ pub fn TextBox.undo_one(mut t: TextBox, redo: bool) {
         t.anchor = t.caret
         t.typing = false
         t.rev += 1
+        t.tv += 1
     }
 }
 
@@ -236,7 +264,7 @@ pub fn offset_at(f: Fonts, text: str, slot: u8, l: TextLine, x: f32) -> u64 {
 
 /// Up or Down across visual lines. False at the first or last line.
 pub fn TextBox.go_line(mut t: TextBox, f: Fonts, width: f32, up: bool, select: bool) -> bool {
-    let lines = box_lines(f, t.text, TEXT, width)
+    let lines = t.lines(f, width)
     let at = line_of(lines, t.caret)
     if up && at == 0 { return false }
     if !up && at + 1 >= lines.len() { return false }

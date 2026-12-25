@@ -297,3 +297,87 @@ test "long lists stop at their ends and old settings still load" {
     assert token_in("app: xapp-1-A123-456-abcdef\nxoxp-111-222-333-abc", "xoxp-") == "xoxp-111-222-333-abc"
     assert token_in("xoxb-111-222-333-abc", "xoxp-") == ""
 }
+
+fn same_lines(a: Vec<TextLine>, b: Vec<TextLine>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn wrap_ok(t: TextBox, f: Fonts, width: f32) -> bool {
+    let fresh = box_lines(f, t.text, TEXT, width)
+    same_lines(t.lines(f, width), fresh) && t.line_count(f, width) == fresh.len()
+}
+
+@overflow(wrap)
+fn next_rand(s: u64) -> u64 { s * 6364136223846793005 + 1442695040888963407 }
+
+test "the cached wrap of a draft always matches a fresh one" {
+    let pieces = ["a", "word ", " ", "\n", "日本", "é", "👍🏼", "longunbrokenwordwithoutanyspaces", "x y z ", "\r\n"]
+    let glyphs: Vec<u32> = [0x65E5, 0x672C, 0xE9, 0x1F44D, 0x4E2D]
+    for seed in 1..9u64 {
+        let f = Fonts {}
+        for _ in 0..SLOTS * 128 { f.ascii.push(8.0) }
+        let t = TextBox { multiline: true }
+        let width: f32 = 120.0
+        let s = seed
+        for _ in 0..400u64 {
+            s = next_rand(s)
+            let op = (s >> 33) % 13
+            s = next_rand(s)
+            let r = s >> 33
+            if op <= 2 { t.insert(pieces[r % pieces.len()]) }
+            else if op == 3 { t.insert(pieces[r % pieces.len()].repeat(30)) }
+            else if op == 4 { t.delete(r % 2 == 0, if r % 3 == 0 { Step.Word } else { Step.Char }) }
+            else if op == 5 { t.go(r % 2 == 0, if r % 4 == 0 { Step.Line } else { Step.Char }, r % 3 == 0) }
+            else if op == 6 { t.undo_one(r % 2 == 0) }
+            else if op == 7 { width = 40.0 + (r % 300).to_f32() }
+            else if op == 8 {
+                // A glyph measured for the first time, or a remeasure after macOS changed fonts.
+                let c = glyphs[r % glyphs.len()]
+                if f.wide.contains(c) { f.wide.insert(c, (r % 30).to_f32()); f.gen += 1 } else { f.wide.insert(c, 4.0 + (r % 20).to_f32()) }
+            }
+            else if op == 9 { t.marked = pieces[r % pieces.len()].clone(); t.rev += 1 }
+            else if op == 10 { t.set(if r % 3 == 0 { "" } else { "restored draft ".repeat(r % 20) }) }
+            else if op == 11 { t.toggle_mark("*") }
+            else { t.move_to(r % (t.text.len() + 1), r % 2 == 0) }
+            // The app rewraps in sync(); sometimes a change lands before that runs.
+            if r % 4 != 0 { t.rewrap(f, width) }
+            assert wrap_ok(t, f, width)
+        }
+    }
+}
+
+test "draft wrap stays right across drafts, editing, pasting and resizing" {
+    let a = sample()
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    click(mut w, mut a, box_id(.Main))
+    w.input_with(mut a, .Commit { text: "word ".repeat(200) }, draw, on)
+    assert wrap_ok(a.main.box, a.fonts, a.main.width) && a.main.box.wrap.lines.len() > 1
+    // The draft is kept on the way out and restored on the way back.
+    a.show("C2"); a.sync()
+    assert a.main.box.text == "" && wrap_ok(a.main.box, a.fonts, a.main.width)
+    a.show("C1"); a.sync()
+    assert a.main.box.text != "" && wrap_ok(a.main.box, a.fonts, a.main.width)
+    // Editing a message swaps the text in; cancelling swaps it out.
+    a.start_edit(.Main, a.chans[a.find("C1") ?? 0].messages[1].id); a.sync()
+    assert wrap_ok(a.main.box, a.fonts, a.main.width)
+    a.stop_edit(.Main); a.sync()
+    assert wrap_ok(a.main.box, a.fonts, a.main.width)
+    // A narrower window wraps again.
+    let before = a.main.width
+    a.w = 900.0; a.sync()
+    assert a.main.width != before && wrap_ok(a.main.box, a.fonts, a.main.width)
+    // A newly measured glyph wraps again.
+    w.input_with(mut a, .Commit { text: "日本".repeat(80) }, draw, on)
+    a.fonts.wide.insert(0x65E5, 30.0)
+    a.sync()
+    assert wrap_ok(a.main.box, a.fonts, a.main.width)
+    // Undo and IME marking.
+    w.input_with(mut a, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert wrap_ok(a.main.box, a.fonts, a.main.width)
+    a.update(.Mark { pane: .Main, text: "にほ" }); a.sync()
+    assert wrap_ok(a.main.box, a.fonts, a.main.width)
+}

@@ -31,13 +31,22 @@ pub struct Fonts {
     ascii: Vec<f32> = []
     wide: Map<u32, f32> = Map.new()
     missing: Vec<u32> = []
+    /// Bumped whenever measured widths change, so cached line wraps know to redo.
+    gen: u64 = 0
 }
+
+/// Changes whenever any width could have changed.
+@derive(Copy, Eq)
+pub struct FontStamp { gen: u64, ascii: u64, wide: u64 }
+
+pub fn Fonts.stamp(f: Fonts) -> FontStamp { FontStamp { gen: f.gen, ascii: f.ascii.len(), wide: f.wide.len() } }
 
 pub fn Fonts.ascii_len() -> u64 { SLOTS * 128 }
 
 pub fn Fonts.ready(f: Fonts) -> bool { f.ascii.len() > 0 }
 
 pub fn Fonts.measure_ascii(mut f: Fonts, sh: ui.Window) needs { ui.WindowHost } {
+    f.gen += 1
     f.ascii.clear()
     for slot in 0..SLOTS {
         let font = slot_font(slot.to_u8())
@@ -62,6 +71,7 @@ pub fn Fonts.measure_missing(mut f: Fonts, sh: ui.Window) -> bool needs { ui.Win
         f.wide.insert(c, sh.measure_text(std.text.from_scalar(c), 15.0, ui.FACE_REGULAR, ""))
         changed = true
     }
+    if changed { f.gen += 1 }
     changed
 }
 
