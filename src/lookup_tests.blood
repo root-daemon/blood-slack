@@ -1,0 +1,151 @@
+namespace slack
+
+// People missing from users.list: channels show first, each person is asked for once, and the names
+// that come back reach the messages already on screen.
+
+fn guests_page(channel: str) -> std.json.Value {
+    js(r#"[
+        {"ts":"1.1","user":"U2","text":"hi"},
+        {"ts":"1.2","user":"W1","text":"from a guest","user_profile":{"display_name":"guest-one"}},
+        {"ts":"1.3","user":"W2","text":"ask <@W3> about it"},
+        {"ts":"1.4","user":"CHGUEST","text":"same guest everywhere"}
+    ]"#.replace("CHGUEST", if channel == "C1" { "W1" } else { "W4" }))
+}
+
+fn guest(id: str) -> std.json.Value { js("{\"user\":{\"id\":\"$id\",\"name\":\"$id\",\"profile\":{\"display_name\":\"Guest $id\"}}}") }
+
+test "people are looked up once, across channels and threads" { provide { std.sys.Clock.Live } { check_once() } }
+
+fn check_once() needs { std.sys.Clock } {
+    let d = fake()
+    let s = Strangers {}
+    let later: Vec<Unnamed> = []
+    let one = d.page(guests_page("C1"), "C1", mut s, mut later)
+    let two = d.page(guests_page("C2"), "C2", mut s, mut later)
+    // Shown at once, with the names Slack sent along.
+    assert one.len() == 4 && two.len() == 4
+    assert one[1].author == "guest-one" && one[2].author == "Unknown" && one[2].text.contains("@someone")
+    // W1 is in both channels and asked for once.
+    assert s.ask == ["W1", "W2", "W3", "W4"] && s.wait.len() == 0
+    assert later.len() == 2 && later[0].was.len() == 3 && later[1].was.len() == 3 && later[1].ids.len() == 4
+    // Another thread that sees the same people waits for these lookups instead of repeating them.
+    let other = Strangers {}
+    let ids = d.strangers(guests_page("C1"), mut other)
+    assert ids.len() == 3 && other.ask.len() == 0 && other.wait == ["W1", "W2", "W3"]
+}
+
+test "names arrive in messages already shown, as if they had been known" { provide { std.sys.Clock.Live } { check_named() } }
+
+fn check_named() needs { std.sys.Clock } {
+    let d = fake()
+    let s = Strangers {}
+    let later: Vec<Unnamed> = []
+    let shown = d.page(guests_page("C1"), "C1", mut s, mut later)
+    let a = sample()
+    a.apply(.ChannelLoaded { id: "C1", messages: shown, counted: false, unread: 0, mentions: 0, last_read: "", has_older: false })
+    // A live edit lands while the lookups are out; its text is newer and must stay.
+    let edited = a.chans[0].messages[3].clone()
+    edited.text = "edited while waiting"
+    a.apply(.Changed { id: "C1", message: edited })
+    for id in s.ask { assert d.record(id, .Some(guest(id))) is .Some(_) }
+    assert d.asking.len() == 0
+    a.apply(d.named(later[0]))
+    // The same page read by a directory that knew everyone from the start.
+    let known = d.page(guests_page("C1"), "C1", mut Strangers {}, mut later)
+    let now = a.chans[0].messages
+    for k in 0..4u64 {
+        assert now[k].author == known[k].author && now[k].initials == known[k].initials && now[k].icon == known[k].icon && now[k].is_bot == known[k].is_bot
+    }
+    assert now[1].author == "Guest W1" && now[2].text.contains("@Guest W3") && now[2].text == known[2].text
+    assert now[3].text == "edited while waiting"
+}
+
+test "no connection leaves a person to be asked again; Slack's no is remembered" { provide { std.sys.Clock.Live } { check_offline() } }
+
+fn check_offline() needs { std.sys.Clock } {
+    let d = fake()
+    let s = Strangers {}
+    let later: Vec<Unnamed> = []
+    let _ = d.page(guests_page("C1"), "C1", mut s, mut later)
+    // W1: the connection dropped. W2: Slack does not know them. W3: answered.
+    assert d.record("W1", .None) is .None
+    assert d.record("W2", .Some(js(r#"{"ok":false,"error":"user_not_found"}"#))) is .Some(u) && u.name == "Unknown"
+    assert d.record("W3", .Some(guest("W3"))) is .Some(_)
+    assert d.asking.len() == 0 && !d.users.contains_str("W1")
+    // Back online, the next look at the page asks only for W1.
+    let again = Strangers {}
+    let _ = d.page(guests_page("C1"), "C1", mut again, mut later)
+    assert again.ask == ["W1"] && again.wait.len() == 0
+}
+
+test "a live message shows at once and is named later" { provide { std.sys.Clock.Live } { check_live() } }
+
+fn check_live() needs { std.sys.Clock } {
+    let d = fake()
+    // Another thread is already looking W1 up; the live message must not wait for it.
+    let busy = Strangers {}
+    d.claim(["W1"], mut busy)
+    let later: Vec<Unnamed> = []
+    let raw = js(r#"{"ts":"9.1","user":"W1","text":"live, with <@W2>","user_profile":{"display_name":"guest-one"}}"#)
+    let .Some(m) = d.live_message(raw, "C1", mut later) else { assert false
+ return }
+    assert m.author == "guest-one" && m.text.contains("@someone")
+    // Nothing new is claimed on the live connection: the worker that names them does that.
+    assert d.asking.len() == 1 && d.asking.contains_str("W1") && later.len() == 1 && later[0].ids == ["W1", "W2"]
+    let worker = Strangers {}
+    d.claim(later[0].ids, mut worker)
+    assert worker.ask == ["W2"] && worker.wait == ["W1"]
+    for id in ["W1", "W2"] { let _ = d.record(id, .Some(guest(id))) }
+    let a = sample()
+    a.receive("C1", m)
+    a.apply(d.named(later[0]))
+    let at = a.chans[0].messages.find_index({ x => x.id == "9.1" }) ?? 999
+    let now = a.chans[0].messages[at]
+    assert now.author == "Guest W1" && now.text.contains("@Guest W2")
+}
+
+test "lookups go at most four at a time, and busy ones go first again" {
+    let r = Rounds { queue: ["W1", "W2", "W3", "W4", "W5", "W6", "W7", "W8", "W9"] }
+    let first = r.next()
+    assert first == ["W1", "W2", "W3", "W4"] && LOOKUPS_AT_ONCE <= 4
+    // Slack was too busy for two of them: they lead the next round.
+    assert r.again(["W2", "W4"]).len() == 0
+    assert r.next() == ["W2", "W4", "W5", "W6"]
+    let rounds: u64 = 0
+    while r.queue.len() > 0 { assert r.next().len() <= 4; rounds += 1 }
+    assert rounds == 1
+    // W2 was refused once; after LOOKUP_TRIES refusals it is given up on, to be asked again later.
+    let refused: u64 = 1
+    while refused + 1 < LOOKUP_TRIES { assert r.again(["W2"]).len() == 0; let _ = r.next(); refused += 1 }
+    assert r.again(["W2"]) == ["W2"] && r.queue.len() == 0
+    // One round at a time across threads: a second thread waits for the turn.
+    let d = Dir {}
+    assert d.take_turn() && !d.take_turn()
+    d.looking = false
+    assert d.take_turn()
+}
+
+test "people Slack could not be reached for are asked again on reconnect" {
+    let dir = std.sync.Mutex.new(Dir {})
+    let q = std.sync.Channel.new<Cmd>(0)
+    let slow = std.sync.Channel.new<Cmd>(0)
+    let u = std.sync.Channel.new<Update>(0)
+    {
+        let h = Hub { dir, jobs: q, pictures: q, slow, updates: u, base: API_BASE, user_token: "", app_token: "", folder: "", cache: "", downloads: "" }
+        h.dir.with { mut d => d.parked.push(Unnamed { channel: "C1", raw: js(r#"[{"ts":"1.1","user":"W1","text":"x"}]"#), ids: ["W1"], was: [("1.1", "x")] }) }
+        h.requeue()
+        assert h.dir.with { d => d.parked.len() } == 0
+        let sent = q.try_recv()
+        assert sent is .Ok(.Rename { tries: 0, pages }) && pages.len() == 1 && pages[0].ids == ["W1"]
+        // Nothing parked: nothing sent.
+        h.requeue()
+        assert q.try_recv() is .Err(_)
+        // A retry waits on the slow queue, not in front of clicks.
+        h.send(.Rename { pages: [], tries: 1 })
+        assert slow.try_recv() is .Ok(.Rename { tries: 1, .. }) && q.try_recv() is .Err(_)
+    }
+    std.sync.Channel.release(move q)
+    std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move u)
+    let _ = std.sync.Mutex.into_inner(move dir)
+}

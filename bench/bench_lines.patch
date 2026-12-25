@@ -1,0 +1,42 @@
+diff --git a/src/main.blood b/src/main.blood
+index f324220..7db8212 100644
+--- a/src/main.blood
++++ b/src/main.blood
+@@ -146,7 +146,7 @@ fn title_of(a: App) -> str {
+ 
+ /// Everything between two frames: takes network updates in, hands work out, keeps rows and
+ /// pictures current. True when the window has to be drawn again.
+-fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs { Net, Mac, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
++fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs { Net, Mac, std.sys.Process, ui.WindowHost, ui.desktop.Host, std.sys.Stdio } {
+     let changed = false
+     let dropped: Vec<ui.ImageId> = []
+     loop {
+@@ -162,7 +162,18 @@ fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs
+                         }
+                         a.pics.insert(url, pic)
+                     }
+-                    other => a.apply(other)
++                    other => {
++                        let bench = other is .ChannelLoaded { .. } || other is .Users(_) || other is .Changed { .. } || other is .Named { .. }
++                        a.apply(other)
++                        if bench {
++                            let (loaded, guests, named) = (0u64, 0u64, 0u64)
++                            for c in a.chans {
++                                if c.messages.len() > 0 { loaded += 1 }
++                                for m in c.messages { if m.user_id.starts_with("W") { guests += 1; if m.author.starts_with("Guest ") { named += 1 } } }
++                            }
++                            std.sys.Stdio.eprintln("BENCH loaded=$loaded guests=$guests named=$named")
++                        }
++                    }
+                 }
+             }
+             .Err(_) => break
+@@ -189,7 +200,7 @@ fn App.settle(mut a: App, h: Hub, mut r: ui.app.Runner<Win, Msg>) -> bool needs
+     changed
+ }
+ 
+-fn App.perform(mut a: App, h: Hub, move f: Fx, mut r: ui.app.Runner<Win, Msg>) needs { Net, Mac, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
++fn App.perform(mut a: App, h: Hub, move f: Fx, mut r: ui.app.Runner<Win, Msg>) needs { Net, Mac, std.sys.Process, ui.WindowHost, ui.desktop.Host, std.sys.Stdio } {
+     match move f {
+         .Open(url) => {
+             if url == NOTIFICATION_SETTINGS {

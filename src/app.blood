@@ -521,6 +521,13 @@ pub fn App.apply(mut a: App, move u: Update) {
             replace_in(mut a.replies, message)
             a.dirty = true
         }
+        .Named { id, messages, was } => {
+            for k in 0..messages.len() {
+                if a.find(id) is .Some(i) { rename_in(mut a.chans[i].messages, messages[k], was[k]) }
+                rename_in(mut a.replies, messages[k], was[k])
+            }
+            a.dirty = true
+        }
         .Deleted { id, ts } => {
             if a.find(id) is .Some(i) { drop_message(mut a.chans[i].messages, ts) }
             let before = a.replies.len()
@@ -674,6 +681,18 @@ fn upsert(mut list: Vec<Message>, move m: Message) -> bool {
     while at > 0 && (!list[at - 1].is_sent() || list[at - 1].ts > m.ts) { at -= 1 }
     list.insert(at, m) ?? ()
     true
+}
+
+/// Puts in the author's name learned since `m` was first shown. Its text too, unless that changed since.
+fn rename_in(mut list: Vec<Message>, m: Message, was: str) {
+    for x in mut list {
+        if x.id != m.id || x.channel_id != m.channel_id { continue }
+        x.author = m.author.clone()
+        x.initials = m.initials.clone()
+        x.icon = m.icon.clone()
+        x.is_bot = m.is_bot
+        if x.text == was { x.text = m.text.clone() }
+    }
 }
 
 /// Edits and send confirmations omit reactions and reply counts, so keep the known ones.
