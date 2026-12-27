@@ -299,8 +299,8 @@ fn App.want_pictures(mut a: App) {
         for i in s { peers.push(a.chans[i].peer(a.me)) }
         for i in d { peers.push(a.chans[i].peer(a.me)) }
     }
-    if a.popup is .Switcher { for j in a.jumps() { if j.0 == 2 { peers.push(j.1.clone()) } } }
-    if a.popup is .NewMessage { peers.append_move(a.people()) }
+    if a.popup is .Switcher { for j in a.jump_items { if j.0 == 2 { peers.push(j.1.clone()) } } }
+    if a.popup is .NewMessage { for id in a.people_items { peers.push(id.clone()) } }
     for s in a.main.items { peers.push(s.user_id.clone()) }
     for s in a.reply.items { peers.push(s.user_id.clone()) }
     for h in a.hits { peers.push(h.message.user_id.clone()) }

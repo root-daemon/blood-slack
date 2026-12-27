@@ -239,6 +239,11 @@ pub struct App {
     pick: u64 = 0
     picked: Vec<str> = []
     emoji_items: Vec<str> = []
+    /// What the switcher or the "New message" picker lists, worked out when its text or
+    /// anything it ranks by changes rather than on every frame.
+    jump_items: Vec<(u8, str)> = []
+    people_items: Vec<str> = []
+    lists_stale: bool = false
     closed: [bool; 3] = [false, false, false]
 
     selection: Selection = Selection {}
@@ -432,6 +437,7 @@ pub fn App.is_news(a: App, u: Update) -> bool {
 }
 
 pub fn App.apply(mut a: App, move u: Update) {
+    if a.popup is .Switcher | .NewMessage { a.lists_stale = true }
     match move u {
         .Work(w) => {
             let icon = if w.icon == "" { a.space.icon.clone() } else { w.icon.clone() }
@@ -1248,6 +1254,7 @@ pub fn Feed.scroll(mut f: Feed, dy: f32) {
 
 /// Rebuilds the rows of both lists when messages or the width changed.
 pub fn App.sync(mut a: App) {
+    if a.lists_stale { a.refresh_lists() }
     a.fonts.learn(a.main.box.text)
     a.fonts.learn(a.reply.box.text)
     a.fonts.learn(a.field.text)
@@ -1488,7 +1495,7 @@ pub fn App.quick_reactions(a: App) -> Vec<str> {
 // -- Suggestions ------------------------------------------------------------------------------
 
 fn App.suggest(mut a: App, pane: Pane) {
-    if pane == .Field { a.pick = 0; a.lists[2] = 0.0; a.refresh_emoji(); return }
+    if pane == .Field { a.pick = 0; a.lists[2] = 0.0; a.refresh_emoji(); a.refresh_lists(); return }
     let c = if pane == .Reply { a.reply.box.clone() } else { a.main.box.clone() }
     let items: Vec<Suggestion> = []
     let from: u64 = 0
@@ -1593,12 +1600,14 @@ fn App.open_popup(mut a: App, p: Popup) {
     a.picked = []
     a.field.set(value)
     a.refresh_emoji()
+    a.refresh_lists()
     if p.typed() { a.focus = .Field; a.refocus = true }
 }
 
 fn App.close_popup(mut a: App) {
     a.popup = .None
     a.emoji_items = []
+    a.refresh_lists()
     a.focus = if a.right is .Thread(_) && a.focus == .Reply { .Reply } else { .Main }
     a.refocus = true
 }
@@ -1621,6 +1630,12 @@ fn App.refresh_emoji(mut a: App) {
     own.sort()
     out.append_move(own)
     a.emoji_items = out
+}
+
+fn App.refresh_lists(mut a: App) {
+    a.lists_stale = false
+    a.jump_items = if a.popup is .Switcher { a.jumps() } else { [] }
+    a.people_items = if a.popup is .NewMessage { a.people() } else { [] }
 }
 
 /// A row in the switcher: (kind, id or text) where kind is 0 search, 1 conversation, 2 person.
@@ -1663,7 +1678,7 @@ fn App.accept_popup(mut a: App) {
     let text = a.field.text.trim()
     if a.popup is .Switcher | .Emoji { .. } { a.choose(a.pick) }
     else if a.popup is .NewMessage {
-        if a.people().len() > 0 && (text != "" || a.picked.len() == 0) { a.choose(a.pick) } else { a.start_dm() }
+        if a.people_items.len() > 0 && (text != "" || a.picked.len() == 0) { a.choose(a.pick) } else { a.start_dm() }
     } else if a.popup is .Status { a.save_status(text) }
     else if a.popup is .NewChannel { a.create_channel(false) }
     else if a.popup is .Topic {
@@ -1675,15 +1690,16 @@ fn App.accept_popup(mut a: App) {
 /// The `ix`th entry of whichever list the popup shows.
 fn App.choose(mut a: App, ix: u64) {
     if a.popup is .Switcher {
-        let jumps = a.jumps()
+        let jumps = a.jump_items.clone()
         if ix >= jumps.len() { return }
         let (kind, id) = (jumps[ix].0, jumps[ix].1.clone())
         a.close_popup()
         if kind == 0 { a.show_hits(.Search(id)) } else if kind == 1 { a.select(id) } else { a.message_user(id) }
     } else if a.popup is .NewMessage {
-        let people = a.people()
+        let people = a.people_items.clone()
         if ix < people.len() && a.picked.len() < 8 { a.picked.push(people[ix].clone()) }
         a.field.set("")
+        a.refresh_lists()
         a.pick = 0
         a.refocus = true
     } else if a.popup is .Emoji { .. } {
@@ -1838,7 +1854,7 @@ fn App.key(mut a: App, pane: Pane, key: ui.KeyIn, m: ui.Mods) {
 fn App.up_down(mut a: App, pane: Pane, up: bool, listing: bool, m: ui.Mods) {
     if pane == .Field {
         if !listing { return }
-        let n = if a.popup is .Switcher { a.jumps().len() } else if a.popup is .NewMessage { a.people().len() } else { a.emoji_items.len() }
+        let n = if a.popup is .Switcher { a.jump_items.len() } else if a.popup is .NewMessage { a.people_items.len() } else { a.emoji_items.len() }
         let by = if a.popup is .Emoji { .. } { EMOJI_COLS } else { 1 }
         if n == 0 { return }
         a.pick = if up { if a.pick >= by { a.pick - by } else { 0 } } else { std.num.min(a.pick + by, n - 1) }
@@ -2013,7 +2029,7 @@ pub fn App.update(mut a: App, move msg: Msg) {
         .SaveStatus { clear } => { let t = if clear { "" } else { a.field.text.trim() }; a.save_status(t) }
         .CreateChannel { private } => a.create_channel(private)
         .StartDm => a.start_dm()
-        .Unpick(id) => a.picked.retain { p => p != id }
+        .Unpick(id) => { a.picked.retain { p => p != id }; a.refresh_lists() }
         .SetAway(away) => { a.out.push(.SetAway { away }); a.close_popup() }
         .Snooze(minutes) => { a.out.push(.Snooze { minutes }); a.close_popup() }
         .Quiet => { a.prefs.notifications_off = !a.prefs.notifications_off; a.fx.push(.SavePrefs) }
