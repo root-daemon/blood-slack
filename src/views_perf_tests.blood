@@ -1,0 +1,168 @@
+namespace slack
+
+// Screens and popups in a huge workspace: run with
+// `BLOOD_SLACK_PERF=1 blood test -k views --release --show-output`. Skipped otherwise.
+// 20k people, 2,000 conversations (500 channels + 1,500 DMs), 3,000 custom emoji.
+
+fn views_on() -> bool needs { std.sys.Env } { (std.sys.Env.var("BLOOD_SLACK_PERF") ?? "") == "1" }
+
+fn vmsg(i: u64, chan: str) -> Message {
+    let text = if i % 3 == 0 { "message number $i with some text :thumbsup: in it" } else if i % 3 == 1 { "a *longer* message $i that goes on for a while so that it wraps onto a second line in the feed, with `code` and _italics_" } else { "ok $i" }
+    Message { id: "${100000 + i * 30}.000100", ts: (100000 + i * 30).to_f64(), channel_id: chan.clone(), user_id: "U${2 + (i / 3) % 40}", author: "Person ${2 + (i / 3) % 40}", text, date: "Day ${i / 300}", time: "9:00 AM" }
+}
+
+fn huge(big: u64) -> App {
+    let a = App { me: "U1", now: 1_800_000_000, focused: true, active: "C1", online: true }
+    a.space = Workspace { id: "T1", name: "Team", short_name: "T", domain: "team.slack.com" }
+    a.users.insert("U1", User { id: "U1", name: "Me", handle: "me", real_name: "Me" })
+    for u in 2..20000u64 { a.users.insert("U$u", User { id: "U$u", name: "Person $u", handle: "person$u", real_name: "Person Number $u", title: "Engineer", avatar: "https://a.example/$u.png" }) }
+    let chans: Vec<Conversation> = []
+    for k in 0..500u64 { chans.push(Conversation { id: "R$k", name: "room-$k", kind: .Public, loaded: true, messages: [vmsg(1, "R$k")], last_read: "1.0", unread: if k % 4 == 0 { 3 } else { 0 }, last_activity: k.to_f64() }) }
+    for k in 0..1500u64 { chans.push(Conversation { id: "D$k", name: "Person ${2 + k}", kind: .Dm, members: ["U1", "U${2 + k}"], loaded: true, messages: [vmsg(1, "D$k")], last_read: "99999999.0", last_activity: (1000 + k).to_f64() }) }
+    let mem: Vec<str> = ["U${2 + i}" for i in 0..5000u64]
+    chans.push(Conversation { id: "C1", name: "general", kind: .Public, loaded: true, members: mem.clone(), messages: [vmsg(i, "C1") for i in 0..big], last_read: "99999999999.0" })
+    chans.push(Conversation { id: "C2", name: "random", kind: .Public, loaded: true, messages: [vmsg(i, "C2") for i in 0..big], last_read: "99999999999.0" })
+    a.chans = chans
+    a.sort_chans()
+    a.members.insert("C1", mem)
+    for e in 0..3000u64 { a.custom.insert("custom_emoji_$e", "https://emoji.example/$e.png") }
+    for k in 0..2000u64 { a.browse.push(ChannelInfo { id: if k < 500 { "R$k" } else { "B$k" }, name: "room-$k", topic: "Topic for room $k", members: 10 + k, joined: k < 500 }) }
+    for _ in 0..SLOTS * 128 { a.fonts.ascii.push(8.0) }
+    a.sync()
+    a
+}
+
+fn von(mut a: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    a.update(m)
+    if a.refocus { a.refocus = false; c.focus(box_id(a.focus)) }
+    a.sync()
+    move c
+}
+
+fn vus(t0: u64, t1: u64, n: u64) -> u64 { (t1 - t0) / n / 1000 }
+
+/// One turn of the window loop after an event: sync, the picture check it runs every turn,
+/// and a redraw.
+fn frame(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.FakeShell) {
+    a.sync()
+    a.want_pictures()
+    a.out.clear()
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+}
+
+fn idle(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.FakeShell, k: u64) -> u64 {
+    let t0 = std.perf.now_ns()
+    for _ in 0..k { a.frame += 1; frame(mut a, mut w, mut sh) }
+    vus(t0, std.perf.now_ns(), k)
+}
+
+/// Types `text` one character at a time into whatever has focus, a frame after each.
+fn typing(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.FakeShell, text: str) -> u64 {
+    let b: [u8] = text
+    let t0 = std.perf.now_ns()
+    for c in b { w.input_with(mut a, .Commit { text: std.text.from_utf8_lossy([c]) }, draw, von); frame(mut a, mut w, mut sh) }
+    vus(t0, std.perf.now_ns(), b.len())
+}
+
+fn wheel(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.FakeShell, x: f32, y: f32, k: u64) -> u64 {
+    let t0 = std.perf.now_ns()
+    for j in 0..k { w.input_with(mut a, .Wheel { x, y, dy: if j < k / 2 { -40.0 } else { 40.0 } }, draw, von); frame(mut a, mut w, mut sh) }
+    vus(t0, std.perf.now_ns(), k)
+}
+
+fn open_close(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.FakeShell, move open: Msg, move close: Msg, k: u64) -> u64 {
+    let t0 = std.perf.now_ns()
+    for _ in 0..k { a.update(open.clone()); frame(mut a, mut w, mut sh); a.update(close.clone()); frame(mut a, mut w, mut sh) }
+    vus(t0, std.perf.now_ns(), k)
+}
+
+fn say_line(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("VIEWS $s") }
+
+test "views huge" { provide { std.sys.Host } { if views_on() { views_huge() } } }
+fn views_huge() needs { std.sys.Stdio } {
+    let a = huge(10000)
+    let w = ui.Scene.open<Msg>(8192, 1240.0, 800.0)
+    let sh = ui.FakeShell {}
+    frame(mut a, mut w, mut sh)
+    let k: u64 = 20
+    say_line("baseline idle ${idle(mut a, mut w, mut sh, k)} us")
+
+    // 1. Switcher.
+    say_line("switcher open+close ${open_close(mut a, mut w, mut sh, .Pop(.Switcher), .ClosePopup, 10)} us")
+    a.update(.Pop(.Switcher)); frame(mut a, mut w, mut sh)
+    w.input_with(mut a, .Focus { id: box_id(.Field) }, draw, von)
+    say_line("switcher idle (empty) ${idle(mut a, mut w, mut sh, k)} us")
+    say_line("switcher key 'person 12' ${typing(mut a, mut w, mut sh, "person 12")} us/key")
+    say_line("switcher idle (typed) ${idle(mut a, mut w, mut sh, k)} us")
+    let d0 = std.perf.now_ns()
+    for j in 0..k { a.update(.Key { pane: .Field, key: if j < k / 2 { .Down } else { .Up }, mods: ui.Mods {} }); frame(mut a, mut w, mut sh) }
+    say_line("switcher arrow key ${vus(d0, std.perf.now_ns(), k)} us/key")
+    let h0 = std.perf.now_ns()
+    for j in 0..k { w.input_with(mut a, .Move { x: 620.0, y: 200.0 + (j % 8).to_f32() * 36.0 }, draw, von); a.want_pictures(); a.out.clear(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    say_line("switcher hover ${vus(h0, std.perf.now_ns(), k)} us/move")
+    let j0 = std.perf.now_ns()
+    for _ in 0..k { let _ = a.jumps() }
+    say_line("switcher jumps() alone ${vus(j0, std.perf.now_ns(), k)} us")
+    a.update(.ClosePopup); frame(mut a, mut w, mut sh)
+
+    // New message people picker.
+    a.update(.Pop(.NewMessage)); frame(mut a, mut w, mut sh)
+    w.input_with(mut a, .Focus { id: box_id(.Field) }, draw, von)
+    say_line("newmsg key 'person 12' ${typing(mut a, mut w, mut sh, "person 12")} us/key, idle ${idle(mut a, mut w, mut sh, k)} us")
+    a.update(.ClosePopup); frame(mut a, mut w, mut sh)
+
+    // 2. Emoji picker.
+    say_line("emoji open+close ${open_close(mut a, mut w, mut sh, .Pop(.Emoji { ts: "" }), .ClosePopup, 10)} us")
+    a.update(.Pop(.Emoji { ts: "" })); frame(mut a, mut w, mut sh)
+    say_line("emoji items ${a.emoji_items.len()}, idle ${idle(mut a, mut w, mut sh, k)} us")
+    say_line("emoji scroll ${wheel(mut a, mut w, mut sh, 620.0, 300.0, k)} us/step")
+    w.input_with(mut a, .Focus { id: box_id(.Field) }, draw, von)
+    say_line("emoji key 'smile' ${typing(mut a, mut w, mut sh, "smile")} us/key")
+    a.update(.ClosePopup); frame(mut a, mut w, mut sh)
+    a.update(.Pop(.Emoji { ts: "" })); frame(mut a, mut w, mut sh)
+    w.input_with(mut a, .Focus { id: box_id(.Field) }, draw, von)
+    say_line("emoji key 'custom' ${typing(mut a, mut w, mut sh, "custom")} us/key")
+    a.update(.ClosePopup); frame(mut a, mut w, mut sh)
+
+    // 3. Composer autocomplete.
+    w.input_with(mut a, .Focus { id: box_id(.Main) }, draw, von)
+    say_line("composer plain key ${typing(mut a, mut w, mut sh, "hello ")} us/key")
+    say_line("composer @ key ${typing(mut a, mut w, mut sh, "@person12")} us/key, items ${a.main.items.len()}")
+    say_line("composer idle with @ list ${idle(mut a, mut w, mut sh, k)} us")
+    a.main.box.set(""); a.main.items = []
+    say_line("composer : key ${typing(mut a, mut w, mut sh, " :custom_e")} us/key, items ${a.main.items.len()}")
+    a.main.box.set(""); a.main.items = []
+    say_line("composer # key ${typing(mut a, mut w, mut sh, " #room-1")} us/key")
+    a.main.box.set(""); a.main.items = []; frame(mut a, mut w, mut sh)
+
+    // 4. Lists.
+    say_line("browse open+close ${open_close(mut a, mut w, mut sh, .Show(.Browse), .Show(.Channel), 10)} us")
+    a.update(.Show(.Browse)); frame(mut a, mut w, mut sh)
+    say_line("browse idle ${idle(mut a, mut w, mut sh, k)} us, scroll ${wheel(mut a, mut w, mut sh, 600.0, 400.0, k)} us/step")
+    a.update(.Show(.Channel)); frame(mut a, mut w, mut sh)
+
+    a.hits = []
+    for i in 0..100u64 { a.hits.push(Hit { channel_id: "C1", channel_name: "general", message: vmsg(i, "C1") }) }
+    a.screen = .Hits(.Search("message")); frame(mut a, mut w, mut sh)
+    say_line("search 100 hits idle ${idle(mut a, mut w, mut sh, k)} us, scroll ${wheel(mut a, mut w, mut sh, 600.0, 400.0, k)} us/step")
+    a.screen = .Channel; frame(mut a, mut w, mut sh)
+
+    say_line("members open+close ${open_close(mut a, mut w, mut sh, .Details(.Members), .CloseRight, 10)} us")
+    a.update(.Details(.Members)); frame(mut a, mut w, mut sh)
+    say_line("members 5k idle ${idle(mut a, mut w, mut sh, k)} us, scroll ${wheel(mut a, mut w, mut sh, 1100.0, 400.0, k)} us/step")
+    say_line("profile open+close ${open_close(mut a, mut w, mut sh, .Profile("U77"), .CloseRight, 10)} us")
+
+    a.update(.CloseRight); frame(mut a, mut w, mut sh)
+    let small = huge(200)
+    let w2 = ui.Scene.open<Msg>(8192, 1240.0, 800.0)
+    frame(mut small, mut w2, mut sh)
+    say_line("control: members open+close, 200-msg channel ${open_close(mut small, mut w2, mut sh, .Details(.Members), .CloseRight, 10)} us")
+
+    // 5. Channel switching between two loaded 10k channels.
+    a.update(.Open("C2")); frame(mut a, mut w, mut sh)
+    a.update(.Open("C1")); frame(mut a, mut w, mut sh)
+    let s0 = std.perf.now_ns()
+    for j in 0..10u64 { a.update(.Open(if j % 2 == 0 { "C2" } else { "C1" })); frame(mut a, mut w, mut sh) }
+    say_line("switch C1<->C2 (10k each) ${vus(s0, std.perf.now_ns(), 10)} us")
+}
