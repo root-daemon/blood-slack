@@ -297,3 +297,29 @@ test "long lists stop at their ends and old settings still load" {
     assert token_in("app: xapp-1-A123-456-abcdef\nxoxp-111-222-333-abc", "xoxp-") == "xoxp-111-222-333-abc"
     assert token_in("xoxb-111-222-333-abc", "xoxp-") == ""
 }
+
+test "the switcher and new-message lists follow typing and live changes" {
+    let a = sample()
+    a.update(.Pop(.Switcher))
+    assert a.jump_items.len() == 3 && a.jump_items == a.jumps()
+    a.update(.Type { pane: .Field, text: "ra" })
+    assert a.jump_items == a.jumps() && a.jump_items[0] == (1u8, "C2")
+    a.update(.Key { pane: .Field, key: .Backspace, mods: ui.Mods {} })
+    a.update(.Key { pane: .Field, key: .Backspace, mods: ui.Mods {} })
+    assert a.field.text == "" && a.jump_items == a.jumps()
+    // Unread conversations go first; a message arriving with the switcher open moves it up.
+    let before = a.jump_items.clone()
+    a.apply(.Received { id: "D1", message: msg("1799999990.000100", 1799999990.0, "U2", "ping") })
+    a.sync()
+    assert a.jump_items == a.jumps() && a.jump_items != before
+    a.update(.ClosePopup)
+    assert a.jump_items.len() == 0
+    // Picking someone takes them off the list; unpicking puts them back.
+    a.update(.Pop(.NewMessage))
+    assert a.people_items == a.people() && a.people_items.contains("U2")
+    a.update(.Type { pane: .Field, text: "jane" })
+    a.update(.Pick(0))
+    assert a.picked == ["U2"] && a.field.text == "" && !a.people_items.contains("U2") && a.people_items == a.people()
+    a.update(.Unpick("U2"))
+    assert a.people_items.contains("U2") && a.people_items == a.people()
+}

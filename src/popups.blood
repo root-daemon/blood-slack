@@ -81,7 +81,7 @@ fn card(a: App, t: Theme, mut v: ui.View<Msg>, w: f32) {
     match a.popup {
         .Switcher => {
             field(a, t, mut v, "Search messages, or jump to a channel or person", w)
-            let jumps = a.jumps()
+            let jumps = a.jump_items
             v.col("rows", ui.Box {}) { mut v => for k in 0..jumps.len() { jump_row(a, t, mut v, k, jumps[k].0, jumps[k].1) } }
         }
         .NewMessage => {
@@ -98,7 +98,7 @@ fn card(a: App, t: Theme, mut v: ui.View<Msg>, w: f32) {
                 }
             }
             field(a, t, mut v, "Type a name", w)
-            let people = a.people()
+            let people = a.people_items
             v.col("rows", ui.Box {}) { mut v => for k in 0..people.len() { person_row(a, t, mut v, people[k], people[k], k == a.pick, .Pick(k)) } }
             v.row("foot", ui.Box { align: .Center }) { mut v =>
                 say(mut v, "l", "Pick one person, or several for a group message", 12.0, REG, t.muted)
